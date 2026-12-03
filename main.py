@@ -1,20 +1,28 @@
 import asyncio
 import os
 import re
+import sqlite3
+from datetime import datetime
 from aiogram import Bot, Dispatcher, F
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.types import Message, CallbackQuery
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command, StateFilter
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 TOKEN = os.getenv("BOT_TOKEN")
-dp = Dispatcher()
+dp = Dispatcher(storage=MemoryStorage())
+OWNER_ID = int(os.getenv("OWNER_ID", "742539969") or 742539969)
+# Access is managed in SQLite: owner, manager, supervisor.
 
 # Справочник. Диагноз и план лечения определяет стоматолог после осмотра.
 MENU = [
     ("search", "🔎 Поиск по проблемам"), ("services", "🦷 Каталог услуг"),
     ("explain", "💬 Объяснить пациенту"), ("sales", "💰 Продажи и возражения"),
     ("questions", "❓ Вопросы пациенту"), ("salesflow", "🧭 Продажа: от обращения до записи"),
-    ("training", "📚 Обучение и тесты"), ("favorites", "⭐ Избранное"),
+    ("training", "📚 Обучение и тесты"), ("clients", "👥 Мой журнал клиентов"), ("favorites", "⭐ Избранное"),
     ("help", "ℹ️ Как пользоваться")
 ]
 
@@ -220,22 +228,215 @@ QUIZ = [
 "Важно понять причину возражения и спокойно объяснить предложение и альтернативы.")
 ]
 
-states = {}
-favorites = {}
+DB_PATH = os.getenv("DB_PATH", "/data/dentalhelper.db")
+
+class ClientForm(StatesGroup):
+    name = State()
+    phone = State()
+    service = State()
+    source = State()
+    status = State()
+    followup = State()
+    comment = State()
+
+class ClientNoteForm(StatesGroup):
+    note = State()
+
+class StaffForm(StatesGroup):
+    user_id = State()
+    role = State()
+
+CLIENT_STATUSES = ["Новый", "Связались", "Консультация назначена", "Думает", "Перезвонить", "Записан", "Пришёл", "Отказ"]
+
+def db_connect():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with db_connect() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS clients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            phone TEXT DEFAULT '',
+            service TEXT DEFAULT '',
+            source TEXT DEFAULT '',
+            status TEXT DEFAULT 'Новый',
+            followup TEXT DEFAULT '',
+            comment TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS client_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            note TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS favorites (
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(user_id, kind, name)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS staff (
+            user_id INTEGER PRIMARY KEY,
+            role TEXT NOT NULL CHECK(role IN ('manager','supervisor')),
+            active INTEGER NOT NULL DEFAULT 1,
+            added_at TEXT NOT NULL
+        )""")
+
+def db_add_client(user_id, data):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    with db_connect() as conn:
+        cur = conn.execute("INSERT INTO clients(user_id,name,phone,service,source,status,followup,comment,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (user_id, data.get("name", ""), data.get("phone", ""), data.get("service", ""), data.get("source", ""), data.get("status", "Новый"), data.get("followup", ""), data.get("comment", ""), now, now))
+        return cur.lastrowid
+
+def get_role(user_id):
+    if OWNER_ID and int(user_id) == OWNER_ID:
+        return "owner"
+    with db_connect() as conn:
+        row = conn.execute("SELECT role FROM staff WHERE user_id=? AND active=1", (int(user_id),)).fetchone()
+    return row["role"] if row else None
+
+def has_global_client_access(user_id):
+    return get_role(user_id) in {"owner", "supervisor"}
+
+def db_set_staff(user_id, role):
+    if role not in {"manager", "supervisor"} or int(user_id) == OWNER_ID:
+        return False
+    with db_connect() as conn:
+        conn.execute("INSERT INTO staff(user_id,role,active,added_at) VALUES(?,?,1,?) ON CONFLICT(user_id) DO UPDATE SET role=excluded.role, active=1",
+                     (int(user_id), role, datetime.now().strftime("%Y-%m-%d %H:%M")))
+    return True
+
+def db_staff_list():
+    with db_connect() as conn:
+        return conn.execute("SELECT user_id,role,active,added_at FROM staff ORDER BY active DESC, added_at DESC").fetchall()
+
+def db_staff_disable(user_id):
+    if int(user_id) == OWNER_ID:
+        return False
+    with db_connect() as conn:
+        cur = conn.execute("UPDATE staff SET active=0 WHERE user_id=?", (int(user_id),))
+        return cur.rowcount > 0
+
+def db_get_client(user_id, client_id, all_access=False):
+    with db_connect() as conn:
+        if all_access:
+            return conn.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
+        return conn.execute("SELECT * FROM clients WHERE id=? AND user_id=?", (client_id, user_id)).fetchone()
+
+def db_list_clients(user_id, limit=30, all_access=False):
+    with db_connect() as conn:
+        if all_access:
+            return conn.execute("SELECT * FROM clients ORDER BY CASE WHEN followup='' THEN 1 ELSE 0 END, followup, id DESC LIMIT ?", (limit,)).fetchall()
+        return conn.execute("SELECT * FROM clients WHERE user_id=? ORDER BY CASE WHEN followup='' THEN 1 ELSE 0 END, followup, id DESC LIMIT ?", (user_id, limit)).fetchall()
+
+def db_search_clients(user_id, query, all_access=False):
+    q = f"%{query}%"
+    with db_connect() as conn:
+        if all_access:
+            return conn.execute("SELECT * FROM clients WHERE name LIKE ? OR phone LIKE ? OR service LIKE ? ORDER BY id DESC LIMIT 20", (q, q, q)).fetchall()
+        return conn.execute("SELECT * FROM clients WHERE user_id=? AND (name LIKE ? OR phone LIKE ? OR service LIKE ?) ORDER BY id DESC LIMIT 20", (user_id, q, q, q)).fetchall()
+
+def db_update_client(user_id, client_id, field, value, all_access=False):
+    if field not in {"status", "followup"}:
+        return
+    with db_connect() as conn:
+        if all_access:
+            conn.execute(f"UPDATE clients SET {field}=?, updated_at=? WHERE id=?", (value, datetime.now().strftime("%Y-%m-%d %H:%M"), client_id))
+        else:
+            conn.execute(f"UPDATE clients SET {field}=?, updated_at=? WHERE id=? AND user_id=?", (value, datetime.now().strftime("%Y-%m-%d %H:%M"), client_id, user_id))
+
+def db_add_note(user_id, client_id, note, all_access=False):
+    with db_connect() as conn:
+        if all_access:
+            row = conn.execute("SELECT user_id FROM clients WHERE id=?", (client_id,)).fetchone()
+        else:
+            row = conn.execute("SELECT user_id FROM clients WHERE id=? AND user_id=?", (client_id, user_id)).fetchone()
+        if row:
+            conn.execute("INSERT INTO client_notes(client_id,user_id,note,created_at) VALUES(?,?,?,?)", (client_id,user_id,note,datetime.now().strftime("%Y-%m-%d %H:%M")))
+            conn.execute("UPDATE clients SET updated_at=? WHERE id=?", (datetime.now().strftime("%Y-%m-%d %H:%M"), client_id))
+
+def db_notes(user_id, client_id, all_access=False):
+    with db_connect() as conn:
+        if all_access:
+            return conn.execute("SELECT note,created_at FROM client_notes WHERE client_id=? ORDER BY id DESC LIMIT 10", (client_id,)).fetchall()
+        return conn.execute("SELECT note,created_at FROM client_notes WHERE client_id=? AND user_id=? ORDER BY id DESC LIMIT 10", (client_id, user_id)).fetchall()
+
+def db_stats(user_id, all_access=False):
+    with db_connect() as conn:
+        if all_access:
+            rows = conn.execute("SELECT status, COUNT(*) AS n FROM clients GROUP BY status").fetchall()
+            total = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+            due = conn.execute("SELECT COUNT(*) FROM clients WHERE followup<>'' AND followup<=? AND status NOT IN ('Записан','Пришёл','Отказ')", (datetime.now().strftime("%Y-%m-%d"),)).fetchone()[0]
+        else:
+            rows = conn.execute("SELECT status, COUNT(*) AS n FROM clients WHERE user_id=? GROUP BY status", (user_id,)).fetchall()
+            total = conn.execute("SELECT COUNT(*) FROM clients WHERE user_id=?", (user_id,)).fetchone()[0]
+            due = conn.execute("SELECT COUNT(*) FROM clients WHERE user_id=? AND followup<>'' AND followup<=? AND status NOT IN ('Записан','Пришёл','Отказ')", (user_id, datetime.now().strftime("%Y-%m-%d"))).fetchone()[0]
+    return total, {r["status"]: r["n"] for r in rows}, due
+
+def db_add_favorite(user_id, kind, name):
+    with db_connect() as conn:
+        conn.execute("INSERT OR IGNORE INTO favorites(user_id,kind,name,created_at) VALUES(?,?,?,?)",
+                     (user_id, kind, name, datetime.now().strftime("%Y-%m-%d %H:%M")))
+
+def db_list_favorites(user_id):
+    with db_connect() as conn:
+        return conn.execute("SELECT kind,name FROM favorites WHERE user_id=? ORDER BY created_at DESC", (user_id,)).fetchall()
+
+
+class AccessMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if not user or not get_role(user.id):
+            if hasattr(event, "answer") and event.__class__.__name__ == "CallbackQuery":
+                await event.answer("Доступ не предоставлен. Попроси владельца добавить тебя в DentalHelper.", show_alert=True)
+            elif hasattr(event, "answer"):
+                await event.answer("🔒 У тебя пока нет доступа к DentalHelper. Попроси владельца добавить твой Telegram ID.")
+            return
+        return await handler(event, data)
+
+dp.message.outer_middleware(AccessMiddleware())
+dp.callback_query.outer_middleware(AccessMiddleware())
+
+
+def item_catalog(kind):
+    return {"problem": PROBLEMS, "service": SERVICES, "script": SCRIPTS,
+            "sale": SALES, "salesflow": SALES_FLOW}.get(kind, {})
+
+def item_key(kind, name):
+    names = list(item_catalog(kind).keys())
+    return str(names.index(name)) if name in names else "-1"
+
+def item_name(kind, key):
+    names = list(item_catalog(kind).keys())
+    try:
+        return names[int(key)]
+    except (ValueError, IndexError):
+        return None
 
 def keyboard(items, prefix, home=True):
     kb = InlineKeyboardBuilder()
     for item in items:
-        kb.button(text=str(item)[:60], callback_data=f"{prefix}:{item}")
+        callback_value = item_key(prefix, item) if prefix in {"problem", "service", "script", "sale", "salesflow"} else str(item)
+        kb.button(text=str(item)[:60], callback_data=f"{prefix}:{callback_value}")
     if home:
         kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
     return kb.as_markup()
 
-def main_keyboard():
+def main_keyboard(user_id=None):
     kb = InlineKeyboardBuilder()
     for key, label in MENU:
         kb.button(text=label, callback_data=f"menu:{key}")
+    if user_id and get_role(user_id) == "owner":
+        kb.button(text="⚙️ Управление сотрудниками", callback_data="staff:menu")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -317,12 +518,13 @@ def item_text(kind, name):
         return f"🧭 {name}\n\nЗадача этапа:\n{idea}\n\nПример фразы:\n{reply}\n\nЧто уточнить:\n{ask}"
     return "Материал не найден."
 
-async def home(message):
+async def home(message, user_id=None):
+    user_id = user_id or message.from_user.id
     await message.edit_text(
         "🦷 DentalHelper\n\nБыстрый справочник для общения с пациентами.\n"
         "Выбери раздел или просто напиши, что нужно найти.\n"
         "Примеры: «болит при накусывании», «коронка», «дорого», «запись на консультацию».",
-        reply_markup=main_keyboard())
+        reply_markup=main_keyboard(user_id))
 
 @dp.message(CommandStart())
 async def start(message: Message):
@@ -331,9 +533,14 @@ async def start(message: Message):
         "Помогу быстро найти информацию, подготовить объяснение пациенту и разобрать возражения.\n"
         "Выбери раздел или отправь поисковый запрос обычным сообщением.\n\n"
         "Важно: диагноз и план лечения определяет стоматолог после осмотра.",
-        reply_markup=main_keyboard())
+        reply_markup=main_keyboard(message.from_user.id))
 
-@dp.message(F.text)
+@dp.message(Command("cancel"))
+async def cancel_form(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Действие отменено.", reply_markup=main_keyboard(message.from_user.id))
+
+@dp.message(F.text, StateFilter(None), ~F.text.startswith("/"))
 async def text_search(message: Message):
     q = message.text.strip()
     if q.startswith("/"):
@@ -342,7 +549,7 @@ async def text_search(message: Message):
     if not results:
         await message.answer(
             "Пока не нашёл подходящий материал. Попробуй написать конкретнее: «болит зуб», «кровоточат дёсны», «имплантация», «боюсь боли» или «дорого».",
-            reply_markup=main_keyboard())
+            reply_markup=main_keyboard(message.from_user.id))
         return
 
     # Если запрос достаточно конкретный — сразу показываем ответ, без перехода в раздел.
@@ -350,7 +557,7 @@ async def text_search(message: Message):
     second_score = results[1][2] if len(results) > 1 else 0
     if score >= 10 and (score - second_score >= 2 or score >= 18):
         kb = InlineKeyboardBuilder()
-        kb.button(text="⭐ В избранное", callback_data=f"fav:{kind}:{name}")
+        kb.button(text="⭐ В избранное", callback_data=f"fav:{kind}:{item_key(kind, name)}")
         kb.button(text="🏠 Главное меню", callback_data="home")
         kb.adjust(1)
         await message.answer(item_text(kind, name), reply_markup=kb.as_markup())
@@ -359,14 +566,14 @@ async def text_search(message: Message):
     kb = InlineKeyboardBuilder()
     icons = {"problem": "🔎", "service": "🦷", "script": "💬", "sale": "💰", "salesflow": "🧭"}
     for result_kind, result_name, _ in results:
-        kb.button(text=f"{icons[result_kind]} {result_name}"[:60], callback_data=f"open:{result_kind}:{result_name}")
+        kb.button(text=f"{icons[result_kind]} {result_name}"[:60], callback_data=f"open:{result_kind}:{item_key(result_kind, result_name)}")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
     await message.answer(f"Нашёл несколько подходящих материалов по запросу «{q}». Выбери наиболее подходящий:", reply_markup=kb.as_markup())
 
 @dp.callback_query(F.data == "home")
 async def home_cb(call: CallbackQuery):
-    await home(call.message)
+    await home(call.message, call.from_user.id)
     await call.answer()
 
 @dp.callback_query(F.data.startswith("menu:"))
@@ -388,6 +595,8 @@ async def menu(call: CallbackQuery):
         await call.message.edit_text("🧭 Продажа от первого обращения до записи\n\nВыбери этап:", reply_markup=keyboard(SALES_FLOW.keys(), "salesflow"))
     elif key == "training":
         await call.message.edit_text("📚 Выбери тест:", reply_markup=keyboard([f"Вопрос {i+1}" for i in range(len(QUIZ))], "quiz"))
+    elif key == "clients":
+        await show_client_menu(call.message, call.from_user.id)
     elif key == "favorites":
         await show_favorites(call)
     elif key == "help":
@@ -403,7 +612,7 @@ async def show_item(call, kind, name):
         await call.answer("Материал не найден", show_alert=True)
         return
     kb = InlineKeyboardBuilder()
-    kb.button(text="⭐ В избранное", callback_data=f"fav:{kind}:{name}")
+    kb.button(text="⭐ В избранное", callback_data=f"fav:{kind}:{item_key(kind, name)}")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
     await call.message.edit_text(item_text(kind, name), reply_markup=kb.as_markup())
@@ -411,46 +620,71 @@ async def show_item(call, kind, name):
 
 @dp.callback_query(F.data.startswith("open:"))
 async def open_cb(call: CallbackQuery):
-    _, kind, name = call.data.split(":", 2)
+    _, kind, key = call.data.split(":", 2)
+    name = item_name(kind, key)
+    if not name:
+        await call.answer("Материал не найден", show_alert=True)
+        return
     await show_item(call, kind, name)
 
 @dp.callback_query(F.data.startswith("problem:"))
 async def problem_cb(call: CallbackQuery):
-    await show_item(call, "problem", call.data.split(":", 1)[1])
+    name = item_name("problem", call.data.split(":", 1)[1])
+    if not name:
+        await call.answer("Материал не найден", show_alert=True)
+        return
+    await show_item(call, "problem", name)
 
 @dp.callback_query(F.data.startswith("service:"))
 async def service_cb(call: CallbackQuery):
-    await show_item(call, "service", call.data.split(":", 1)[1])
+    name = item_name("service", call.data.split(":", 1)[1])
+    if not name:
+        await call.answer("Материал не найден", show_alert=True)
+        return
+    await show_item(call, "service", name)
 
 @dp.callback_query(F.data.startswith("script:"))
 async def script_cb(call: CallbackQuery):
-    await show_item(call, "script", call.data.split(":", 1)[1])
+    name = item_name("script", call.data.split(":", 1)[1])
+    if not name:
+        await call.answer("Материал не найден", show_alert=True)
+        return
+    await show_item(call, "script", name)
 
 @dp.callback_query(F.data.startswith("sale:"))
 async def sale_cb(call: CallbackQuery):
-    await show_item(call, "sale", call.data.split(":", 1)[1])
+    name = item_name("sale", call.data.split(":", 1)[1])
+    if not name:
+        await call.answer("Материал не найден", show_alert=True)
+        return
+    await show_item(call, "sale", name)
 
 @dp.callback_query(F.data.startswith("salesflow:"))
 async def salesflow_cb(call: CallbackQuery):
-    await show_item(call, "salesflow", call.data.split(":", 1)[1])
+    name = item_name("salesflow", call.data.split(":", 1)[1])
+    if not name:
+        await call.answer("Материал не найден", show_alert=True)
+        return
+    await show_item(call, "salesflow", name)
 
 @dp.callback_query(F.data.startswith("fav:"))
 async def fav_cb(call: CallbackQuery):
-    _, kind, name = call.data.split(":", 2)
-    user = call.from_user.id
-    favorites.setdefault(user, [])
-    if (kind, name) not in favorites[user]:
-        favorites[user].append((kind, name))
+    _, kind, key = call.data.split(":", 2)
+    name = item_name(kind, key)
+    if not name:
+        await call.answer("Материал не найден", show_alert=True)
+        return
+    db_add_favorite(call.from_user.id, kind, name)
     await call.answer("Добавлено в избранное ⭐", show_alert=True)
 
 async def show_favorites(call: CallbackQuery):
-    items = favorites.get(call.from_user.id, [])
+    items = [(row["kind"], row["name"]) for row in db_list_favorites(call.from_user.id)]
     if not items:
         await call.message.edit_text("⭐ Избранное пока пустое. Открой карточку материала и нажми «В избранное».", reply_markup=keyboard(["Назад"], "back"))
     else:
         kb = InlineKeyboardBuilder()
         for kind, name in items:
-            kb.button(text=name[:60], callback_data=f"open:{kind}:{name}")
+            kb.button(text=name[:60], callback_data=f"open:{kind}:{item_key(kind, name)}")
         kb.button(text="🏠 Главное меню", callback_data="home")
         kb.adjust(1)
         await call.message.edit_text("⭐ Сохранённые материалы:", reply_markup=kb.as_markup())
@@ -489,9 +723,378 @@ async def back_cb(call: CallbackQuery):
     await home(call.message)
     await call.answer()
 
+
+async def show_client_menu(message, user_id):
+    role = get_role(user_id)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="➕ Добавить клиента", callback_data="crm:add")
+    kb.button(text="📋 Список клиентов", callback_data="crm:list")
+    kb.button(text="🔍 Найти клиента", callback_data="crm:search")
+    kb.button(text="📊 Моя статистика", callback_data="crm:stats")
+    kb.button(text="🏠 Главное меню", callback_data="home")
+    kb.adjust(1)
+    title = "👥 Общая клиентская база" if role in {"owner", "supervisor"} else "👥 Мой журнал клиентов"
+    detail = "Владелец и руководитель видят все карточки; менеджер — только свои." if role in {"owner", "supervisor"} else "Здесь хранятся только твои обращения и заметки."
+    await message.edit_text(title + "\n\n" + detail + " Контакты, услуга, статус и дата следующего контакта.", reply_markup=kb.as_markup())
+
+def client_keyboard(client_id, can_edit=True):
+    kb = InlineKeyboardBuilder()
+    if can_edit:
+        kb.button(text="📝 Добавить заметку", callback_data=f"crm:note:{client_id}")
+        kb.button(text="🔄 Изменить статус", callback_data=f"crm:status:{client_id}")
+        kb.button(text="📅 Изменить дату контакта", callback_data=f"crm:date:{client_id}")
+    kb.button(text="⬅️ К списку", callback_data="crm:list")
+    kb.button(text="🏠 Главное меню", callback_data="home")
+    kb.adjust(1)
+    return kb.as_markup()
+
+async def send_client_card(target, user_id, client_id, edit=False):
+    role = get_role(user_id)
+    all_access = role in {"owner", "supervisor"}
+    c = db_get_client(user_id, client_id, all_access=all_access)
+    if not c:
+        msg = "Клиент не найден. Возможно, карточка уже недоступна."
+        if edit:
+            await target.edit_text(msg, reply_markup=keyboard(["Назад"], "back"))
+        else:
+            await target.answer(msg)
+        return
+    notes = db_notes(user_id, client_id, all_access=all_access)
+    note_text = "\n".join(f"• {n['created_at']}: {n['note']}" for n in notes) if notes else "Пока нет заметок."
+    text = (f"👤 Клиент №{c['id']} — {c['name']}\n\nТелефон: {c['phone'] or 'не указан'}\n"
+            f"Интерес: {c['service'] or 'не указано'}\nИсточник: {c['source'] or 'не указан'}\n"
+            f"Статус: {c['status']}\nСледующий контакт: {c['followup'] or 'не назначен'}\n"
+            f"Комментарий: {c['comment'] or 'нет'}\n\nИстория заметок:\n{note_text}")
+    if edit:
+        await target.edit_text(text, reply_markup=client_keyboard(client_id, can_edit=role != "supervisor"))
+    else:
+        await target.answer(text, reply_markup=client_keyboard(client_id, can_edit=role != "supervisor"))
+
+@dp.callback_query(F.data == "crm:add")
+async def crm_add(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(ClientForm.name)
+    await call.message.answer("➕ Новый клиент\n\nНапиши имя клиента. Для отмены отправь /cancel.")
+    await call.answer()
+
+@dp.message(ClientForm.name)
+async def crm_name(message: Message, state: FSMContext):
+    name = message.text.strip()
+    if len(name) < 2 or len(name) > 80:
+        await message.answer("Укажи имя от 2 до 80 символов.")
+        return
+    await state.update_data(name=name)
+    await state.set_state(ClientForm.phone)
+    await message.answer("Укажи телефон клиента или отправь «-», если пока не хочешь его сохранять.")
+
+@dp.message(ClientForm.phone)
+async def crm_phone(message: Message, state: FSMContext):
+    phone = message.text.strip()
+    if phone != "-" and len(phone) > 40:
+        await message.answer("Слишком длинный номер. Попробуй ещё раз или отправь «-».")
+        return
+    await state.update_data(phone="" if phone == "-" else phone)
+    await state.set_state(ClientForm.service)
+    await message.answer("Какая услуга интересует клиента? Например: имплантация, коронка, гигиена. Можно «-».")
+
+@dp.message(ClientForm.service)
+async def crm_service(message: Message, state: FSMContext):
+    value = message.text.strip()
+    await state.update_data(service="" if value == "-" else value[:120])
+    await state.set_state(ClientForm.source)
+    await message.answer("Откуда пришёл клиент? Например: звонок, сайт, мессенджер, рекомендация. Можно «-».")
+
+@dp.message(ClientForm.source)
+async def crm_source(message: Message, state: FSMContext):
+    value = message.text.strip()
+    await state.update_data(source="" if value == "-" else value[:120])
+    await state.set_state(ClientForm.status)
+    await message.answer("Выбери статус:\n" + "\n".join(f"{i+1}. {v}" for i,v in enumerate(CLIENT_STATUSES)) + "\nОтправь номер статуса или «-» для «Новый».")
+
+@dp.message(ClientForm.status)
+async def crm_status(message: Message, state: FSMContext):
+    value = message.text.strip()
+    if value == "-":
+        status = "Новый"
+    elif value.isdigit() and 1 <= int(value) <= len(CLIENT_STATUSES):
+        status = CLIENT_STATUSES[int(value)-1]
+    elif value in CLIENT_STATUSES:
+        status = value
+    else:
+        await message.answer("Отправь номер из списка или название статуса.")
+        return
+    await state.update_data(status=status)
+    await state.set_state(ClientForm.followup)
+    await message.answer("Дата следующего контакта в формате ГГГГ-ММ-ДД, например 2026-12-05. Если не нужна — отправь «-».")
+
+@dp.message(ClientForm.followup)
+async def crm_followup(message: Message, state: FSMContext):
+    value = message.text.strip()
+    if value == "-":
+        value = ""
+    elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        await message.answer("Нужен формат ГГГГ-ММ-ДД, например 2026-12-05, или «-».")
+        return
+    else:
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+        except ValueError:
+            await message.answer("Такой даты нет. Проверь дату или отправь «-».")
+            return
+    await state.update_data(followup=value)
+    await state.set_state(ClientForm.comment)
+    await message.answer("Короткий комментарий по обращению или «-». Не записывай диагнозы и медицинские подробности.")
+
+@dp.message(ClientForm.comment)
+async def crm_comment(message: Message, state: FSMContext):
+    value = message.text.strip()
+    data = await state.get_data()
+    data["comment"] = "" if value == "-" else value[:500]
+    client_id = db_add_client(message.from_user.id, data)
+    await state.clear()
+    await message.answer(f"✅ Клиент сохранён. Номер карточки: {client_id}")
+    await send_client_card(message, message.from_user.id, client_id, edit=False)
+
+@dp.callback_query(F.data == "crm:list")
+async def crm_list(call: CallbackQuery):
+    rows = db_list_clients(call.from_user.id, all_access=has_global_client_access(call.from_user.id))
+    if not rows:
+        await call.message.edit_text("📋 Клиентов пока нет. Нажми «Добавить клиента», чтобы создать первую карточку.", reply_markup=keyboard(["Назад"], "back"))
+    else:
+        kb = InlineKeyboardBuilder()
+        for c in rows:
+            label = f"{c['name']} · {c['status']}"
+            if c['followup']:
+                label += f" · {c['followup']}"
+            kb.button(text=label[:60], callback_data=f"crm:view:{c['id']}")
+        kb.button(text="⬅️ В журнал", callback_data="menu:clients")
+        kb.button(text="🏠 Главное меню", callback_data="home")
+        kb.adjust(1)
+        await call.message.edit_text("📋 Последние клиенты (до 30):", reply_markup=kb.as_markup())
+    await call.answer()
+
+@dp.callback_query(F.data == "crm:search")
+async def crm_search_start(call: CallbackQuery, state: FSMContext):
+    await state.set_state(ClientNoteForm.note)
+    await state.update_data(search_mode=True)
+    await call.message.answer("🔍 Напиши имя, телефон или услугу для поиска по своим клиентам. Для отмены — /cancel.")
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("crm:view:"))
+async def crm_view(call: CallbackQuery):
+    client_id = int(call.data.rsplit(":", 1)[1])
+    await send_client_card(call.message, call.from_user.id, client_id, edit=True)
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("crm:note:"))
+async def crm_note_start(call: CallbackQuery, state: FSMContext):
+    if get_role(call.from_user.id) == "supervisor":
+        await call.answer("Режим просмотра: изменение карточек недоступно.", show_alert=True)
+        return
+    client_id = int(call.data.rsplit(":", 1)[1])
+    if not db_get_client(call.from_user.id, client_id, all_access=has_global_client_access(call.from_user.id)):
+        await call.answer("Клиент не найден", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(ClientNoteForm.note)
+    await state.update_data(client_id=client_id, search_mode=False)
+    await call.message.answer("Напиши заметку по общению. Не добавляй диагнозы и медицинские подробности. Для отмены — /cancel.")
+    await call.answer()
+
+@dp.message(ClientNoteForm.note)
+async def crm_note_or_search(message: Message, state: FSMContext):
+    data = await state.get_data()
+    value = message.text.strip()
+    if data.get("search_mode"):
+        await state.clear()
+        rows = db_search_clients(message.from_user.id, value, all_access=has_global_client_access(message.from_user.id))
+        if not rows:
+            await message.answer("Ничего не найдено в твоём журнале.", reply_markup=main_keyboard(message.from_user.id))
+            return
+        kb = InlineKeyboardBuilder()
+        for c in rows:
+            kb.button(text=f"{c['name']} · {c['status']}"[:60], callback_data=f"crm:view:{c['id']}")
+        kb.button(text="🏠 Главное меню", callback_data="home")
+        kb.adjust(1)
+        await message.answer("Результаты поиска:", reply_markup=kb.as_markup())
+        return
+    if data.get("date_mode"):
+        client_id = data.get("client_id")
+        if value == "-":
+            value = ""
+        elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            await message.answer("Нужен формат ГГГГ-ММ-ДД или «-», чтобы очистить дату.")
+            return
+        else:
+            try:
+                datetime.strptime(value, "%Y-%m-%d")
+            except ValueError:
+                await message.answer("Такой даты нет. Проверь дату или отправь «-».")
+                return
+        db_update_client(message.from_user.id, client_id, "followup", value, all_access=get_role(message.from_user.id)=="owner")
+        await state.clear()
+        await message.answer("✅ Дата следующего контакта обновлена.")
+        await send_client_card(message, message.from_user.id, client_id, edit=False)
+        return
+    client_id = data.get("client_id")
+    if client_id:
+        db_add_note(message.from_user.id, client_id, value[:500], all_access=get_role(message.from_user.id)=="owner")
+        await state.clear()
+        await message.answer("✅ Заметка сохранена.")
+        await send_client_card(message, message.from_user.id, client_id, edit=False)
+
+@dp.callback_query(F.data.startswith("crm:status:"))
+async def crm_status_menu(call: CallbackQuery):
+    if get_role(call.from_user.id) == "supervisor":
+        await call.answer("Режим просмотра: изменение карточек недоступно.", show_alert=True)
+        return
+    client_id = int(call.data.rsplit(":", 1)[1])
+    if not db_get_client(call.from_user.id, client_id, all_access=has_global_client_access(call.from_user.id)):
+        await call.answer("Клиент не найден", show_alert=True)
+        return
+    kb = InlineKeyboardBuilder()
+    for i, status in enumerate(CLIENT_STATUSES):
+        kb.button(text=status, callback_data=f"crm:setstatus:{client_id}:{i}")
+    kb.button(text="⬅️ К карточке", callback_data=f"crm:view:{client_id}")
+    kb.adjust(1)
+    await call.message.edit_text("Выбери новый статус:", reply_markup=kb.as_markup())
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("crm:setstatus:"))
+async def crm_set_status(call: CallbackQuery):
+    if get_role(call.from_user.id) == "supervisor":
+        await call.answer("Режим просмотра: изменение карточек недоступно.", show_alert=True)
+        return
+    _, _, client_id, status_index = call.data.split(":", 3)
+    client_id = int(client_id)
+    try:
+        status = CLIENT_STATUSES[int(status_index)]
+    except (ValueError, IndexError):
+        await call.answer("Статус не найден", show_alert=True)
+        return
+    if not db_get_client(call.from_user.id, client_id, all_access=get_role(call.from_user.id)=="owner"):
+        await call.answer("Клиент не найден", show_alert=True)
+        return
+    db_update_client(call.from_user.id, client_id, "status", status, all_access=get_role(call.from_user.id)=="owner")
+    await send_client_card(call.message, call.from_user.id, client_id, edit=True)
+    await call.answer("Статус обновлён")
+
+@dp.callback_query(F.data.startswith("crm:date:"))
+async def crm_date_start(call: CallbackQuery, state: FSMContext):
+    if get_role(call.from_user.id) == "supervisor":
+        await call.answer("Режим просмотра: изменение карточек недоступно.", show_alert=True)
+        return
+    client_id = int(call.data.rsplit(":", 1)[1])
+    if not db_get_client(call.from_user.id, client_id, all_access=has_global_client_access(call.from_user.id)):
+        await call.answer("Клиент не найден", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(ClientNoteForm.note)
+    await state.update_data(date_mode=True, client_id=client_id)
+    await call.message.answer("Отправь новую дату следующего контакта в формате ГГГГ-ММ-ДД или «-», чтобы очистить дату.")
+    await call.answer()
+
+@dp.callback_query(F.data == "crm:stats")
+async def crm_stats(call: CallbackQuery):
+    total, by_status, due = db_stats(call.from_user.id, all_access=has_global_client_access(call.from_user.id))
+    lines = [f"• {s}: {by_status.get(s, 0)}" for s in CLIENT_STATUSES]
+    await call.message.edit_text("📊 Моя статистика\n\n" + f"Всего клиентов: {total}\nКонтакт запланирован на сегодня или просрочен: {due}\n\n" + "\n".join(lines), reply_markup=keyboard(["Назад"], "back"))
+    await call.answer()
+
+
+@dp.callback_query(F.data == "staff:menu")
+async def staff_menu(call: CallbackQuery):
+    if get_role(call.from_user.id) != "owner":
+        await call.answer("Только владелец может управлять сотрудниками.", show_alert=True)
+        return
+    kb = InlineKeyboardBuilder()
+    kb.button(text="➕ Добавить сотрудника", callback_data="staff:add")
+    kb.button(text="👥 Список сотрудников", callback_data="staff:list")
+    kb.button(text="🏠 Главное меню", callback_data="home")
+    kb.adjust(1)
+    await call.message.edit_text("⚙️ Управление сотрудниками\n\nДобавляй сотрудников по их числовому Telegram ID. Менеджер работает со своими клиентами, руководитель видит общую базу только для просмотра.", reply_markup=kb.as_markup())
+    await call.answer()
+
+@dp.callback_query(F.data == "staff:add")
+async def staff_add_start(call: CallbackQuery, state: FSMContext):
+    if get_role(call.from_user.id) != "owner":
+        await call.answer("Недостаточно прав", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(StaffForm.user_id)
+    await call.message.answer("Отправь числовой Telegram ID сотрудника. После добавления он сможет открыть бота. Для отмены — /cancel.")
+    await call.answer()
+
+@dp.message(StaffForm.user_id)
+async def staff_user_id(message: Message, state: FSMContext):
+    if get_role(message.from_user.id) != "owner":
+        await state.clear()
+        return
+    value = message.text.strip()
+    if not value.isdigit() or int(value) <= 0 or int(value) == OWNER_ID:
+        await message.answer("Нужен корректный числовой Telegram ID другого пользователя.")
+        return
+    await state.update_data(staff_user_id=int(value))
+    await state.set_state(StaffForm.role)
+    await message.answer("Выбери роль: отправь 1 — Менеджер; 2 — Руководитель (просмотр общей базы и статистики).")
+
+@dp.message(StaffForm.role)
+async def staff_role(message: Message, state: FSMContext):
+    if get_role(message.from_user.id) != "owner":
+        await state.clear()
+        return
+    value = message.text.strip()
+    roles = {"1": "manager", "2": "supervisor"}
+    if value not in roles:
+        await message.answer("Отправь 1 для менеджера или 2 для руководителя.")
+        return
+    data = await state.get_data()
+    db_set_staff(data["staff_user_id"], roles[value])
+    await state.clear()
+    label = "Менеджер" if roles[value] == "manager" else "Руководитель"
+    await message.answer(f"✅ Сотрудник {data['staff_user_id']} добавлен. Роль: {label}.", reply_markup=main_keyboard(message.from_user.id))
+
+@dp.callback_query(F.data == "staff:list")
+async def staff_list(call: CallbackQuery):
+    if get_role(call.from_user.id) != "owner":
+        await call.answer("Недостаточно прав", show_alert=True)
+        return
+    rows = db_staff_list()
+    kb = InlineKeyboardBuilder()
+    lines = []
+    for row in rows:
+        role_label = "Менеджер" if row["role"] == "manager" else "Руководитель"
+        state_label = "активен" if row["active"] else "отключён"
+        lines.append(f"• {row['user_id']} — {role_label} ({state_label})")
+        if row["active"]:
+            kb.button(text=f"🚫 Отключить {row['user_id']}", callback_data=f"staff:disable:{row['user_id']}")
+    kb.button(text="⬅️ Назад", callback_data="staff:menu")
+    kb.adjust(1)
+    await call.message.edit_text("👥 Сотрудники\n\n" + ("\n".join(lines) if lines else "Сотрудников пока нет."), reply_markup=kb.as_markup())
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("staff:disable:"))
+async def staff_disable(call: CallbackQuery):
+    if get_role(call.from_user.id) != "owner":
+        await call.answer("Недостаточно прав", show_alert=True)
+        return
+    try:
+        staff_id = int(call.data.rsplit(":", 1)[1])
+    except ValueError:
+        await call.answer("Некорректный ID", show_alert=True)
+        return
+    db_staff_disable(staff_id)
+    await call.answer("Доступ отключён")
+    await staff_list(call)
+
+
 async def main():
     if not TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
+    if not OWNER_ID:
+        raise RuntimeError("Не задан OWNER_ID: добавь свой Telegram ID в переменные окружения FadeHost")
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    init_db()
     bot = Bot(token=TOKEN)
     await dp.start_polling(bot)
 
