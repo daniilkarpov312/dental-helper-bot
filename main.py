@@ -745,7 +745,8 @@ def section_keyboard(items, back="home"):
     for key, label in items:
         kb.button(text=label, callback_data=f"section:{key}")
     kb.button(text="🏠 Главное меню", callback_data=back)
-    kb.adjust(2)
+    # Одна кнопка в строке: длинные подписи не сжимаются на узком экране телефона.
+    kb.adjust(1)
     return kb.as_markup()
 
 def norm(s):
@@ -926,11 +927,12 @@ async def menu(call: CallbackQuery):
         # These destinations are handled by the menu: callback router.
         # Do not use section_keyboard here: it emits section:<key> callbacks.
         kb = InlineKeyboardBuilder()
-        kb.button(text="🎓 Обучение сотрудников", callback_data="menu:training")
+        kb.button(text="🎓 Обучение", callback_data="menu:training")
         kb.button(text="📊 Аналитика", callback_data="menu:analytics")
-        kb.button(text="🔎 Поиск по базе", callback_data="menu:search")
+        kb.button(text="🔎 Поиск", callback_data="menu:search")
         kb.button(text="🏠 Главное меню", callback_data="home")
-        kb.adjust(2, 1, 1)
+        # Короткие подписи и одна кнопка в строке для мобильного Telegram.
+        kb.adjust(1)
         await safe_edit(call.message, "➕ Дополнительные инструменты\n\nВыбери нужный раздел:", reply_markup=kb.as_markup())
     elif key == "clients":
         await show_client_menu(call.message, call.from_user.id)
