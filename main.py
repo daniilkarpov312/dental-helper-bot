@@ -3,7 +3,7 @@ import difflib
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, F
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.types import Message, CallbackQuery
@@ -487,6 +487,14 @@ def init_db():
             viewed_at TEXT NOT NULL,
             PRIMARY KEY(user_id, kind, name)
         )""")
+        # Privacy-preserving activity counters: no message text or patient data is stored.
+        conn.execute("""CREATE TABLE IF NOT EXISTS user_activity (
+            user_id INTEGER PRIMARY KEY,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            callback_count INTEGER NOT NULL DEFAULT 0
+        )""")
         # Safe, additive migrations: existing client data is preserved.
         cols = {row[1] for row in conn.execute("PRAGMA table_info(clients)").fetchall()}
         if "lost_reason" not in cols:
@@ -512,6 +520,49 @@ def get_role(user_id):
 
 def has_global_client_access(user_id):
     return get_role(user_id) in {"owner", "supervisor"}
+
+def db_touch_activity(user_id, event_type):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    column = "message_count" if event_type == "message" else "callback_count"
+    with db_connect() as conn:
+        conn.execute(
+            f"""INSERT INTO user_activity(user_id, first_seen, last_seen, {column})
+                VALUES(?,?,?,1)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    last_seen=excluded.last_seen,
+                    {column}={column}+1""",
+            (int(user_id), now, now)
+        )
+
+def db_activity_report():
+    now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    week = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    month = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    with db_connect() as conn:
+        rows = conn.execute("""SELECT s.user_id, s.role, s.active, a.first_seen, a.last_seen,
+                                     COALESCE(a.message_count,0) AS message_count,
+                                     COALESCE(a.callback_count,0) AS callback_count
+                              FROM staff s LEFT JOIN user_activity a ON a.user_id=s.user_id
+                              WHERE s.active=1
+                              ORDER BY CASE WHEN a.last_seen IS NULL THEN 1 ELSE 0 END, a.last_seen DESC""").fetchall()
+        owner = conn.execute("SELECT first_seen,last_seen,message_count,callback_count FROM user_activity WHERE user_id=?", (OWNER_ID,)).fetchone()
+    active_today = 1 if owner and owner["last_seen"] and owner["last_seen"].startswith(today) else 0
+    active_week = 1 if owner and owner["last_seen"] and owner["last_seen"] >= week else 0
+    active_month = 1 if owner and owner["last_seen"] and owner["last_seen"] >= month else 0
+    for row in rows:
+        seen = row["last_seen"] or ""
+        active_today += int(bool(seen) and seen.startswith(today))
+        active_week += int(bool(seen) and seen >= week)
+        active_month += int(bool(seen) and seen >= month)
+    return {
+        "registered": len(rows) + 1,
+        "active_today": active_today,
+        "active_week": active_week,
+        "active_month": active_month,
+        "owner": owner,
+        "staff": rows,
+    }
 
 def db_set_staff(user_id, role):
     if role not in {"manager", "supervisor"} or int(user_id) == OWNER_ID:
@@ -706,6 +757,8 @@ class AccessMiddleware(BaseMiddleware):
             elif hasattr(event, "answer"):
                 await event.answer("🔒 У тебя пока нет доступа к DentalHelper. Попроси владельца добавить твой Telegram ID.")
             return
+        event_type = "callback" if event.__class__.__name__ == "CallbackQuery" else "message"
+        db_touch_activity(user.id, event_type)
         return await handler(event, data)
 
 dp.message.outer_middleware(AccessMiddleware())
@@ -1784,6 +1837,7 @@ async def staff_menu(call: CallbackQuery):
     kb.button(text="➕ Добавить сотрудника", callback_data="staff:add")
     kb.button(text="👥 Список сотрудников", callback_data="staff:list")
     kb.button(text="📈 Отчёт по команде", callback_data="staff:report")
+    kb.button(text="👣 Статистика использования", callback_data="staff:activity")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
     await safe_edit(call.message, "⚙️ Управление сотрудниками\n\nДобавляй сотрудников по их числовому Telegram ID. Менеджер работает со своими пациентами, руководитель видит общую базу только для просмотра.", reply_markup=kb.as_markup())
@@ -1940,6 +1994,35 @@ async def crm_reason_save(message: Message, state: FSMContext):
         else: conn.execute("UPDATE clients SET lost_reason=?, updated_at=? WHERE id=? AND user_id=?", (reason, datetime.now().strftime("%Y-%m-%d %H:%M"), client_id, message.from_user.id))
     await state.clear(); await message.answer("✅ Причина сохранена.")
     await send_client_card(message, message.from_user.id, client_id, edit=False)
+
+@dp.callback_query(F.data == "staff:activity")
+async def staff_activity(call: CallbackQuery):
+    if get_role(call.from_user.id) != "owner":
+        await call.answer("Статистика доступна только владельцу.", show_alert=True)
+        return
+    report = db_activity_report()
+    lines = [
+        "👣 Статистика использования",
+        "",
+        f"Сотрудников с доступом (включая владельца): {report['registered']}",
+        f"Заходили сегодня: {report['active_today']}",
+        f"Заходили за 7 дней: {report['active_week']}",
+        f"Заходили за 30 дней: {report['active_month']}",
+        "",
+        "Последняя активность:"
+    ]
+    owner = report["owner"]
+    owner_seen = owner["last_seen"] if owner and owner["last_seen"] else "ещё не зафиксирована"
+    lines.append(f"• Владелец: {owner_seen}")
+    for row in report["staff"]:
+        role_label = "Менеджер" if row["role"] == "manager" else "Руководитель"
+        seen = row["last_seen"] or "ещё не заходил после обновления"
+        lines.append(f"• {role_label} {row['user_id']}: {seen}")
+    lines.extend(["", "Учитываются сообщения и нажатия кнопок после установки версии со статистикой.",
+                  "Текст сообщений не сохраняется. Прошлую активность восстановить нельзя."])
+    await safe_edit(call.message, "\n".join(lines), reply_markup=keyboard(["⬅️ Назад"], "back"))
+    await call.answer()
+
 
 @dp.callback_query(F.data == "staff:report")
 async def staff_report(call: CallbackQuery):
