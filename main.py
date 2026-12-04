@@ -774,6 +774,21 @@ SEARCH_ALIASES = {
     "цена": "стоимость дорого бюджет",
     "записаться": "запись консультация прием",
     "запись": "записаться консультация прием",
+    "страшно": "страх боюсь тревога боль анестезия",
+    "страх": "страшно боюсь тревога боль анестезия",
+    "имплантации": "имплантация имплант имплантолог отсутствует зуб",
+    "имплантацию": "имплантация имплант имплантолог отсутствует зуб",
+    "протез": "протезирование коронка мост съемный протез",
+    "протезы": "протезирование коронка мост съемный протез",
+    "выбелить": "отбеливание эстетика цвет эмаль",
+    "желтый": "пигментация налет отбеливание гигиена",
+    "желтые": "пигментация налет отбеливание гигиена",
+    "кровоточит": "кровоточивость десна гингивит пародонтит",
+    "чувствительность": "реакция холодное горячее эмаль гиперестезия",
+    "реагирует": "чувствительность холодное горячее сладкое",
+    "рассрочка": "оплата бюджет дорого стоимость",
+    "отказ": "возражение дорого боюсь подумаю отказ",
+    "подумаю": "возражение сомнение перезвонить решение",
 }
 
 STOP_WORDS = {"и", "а", "но", "в", "на", "по", "с", "у", "за", "для", "что", "как", "это", "мне", "уже", "есть", "ли", "пациент", "проблема", "проблемы"}
@@ -781,7 +796,15 @@ STOP_WORDS = {"и", "а", "но", "в", "на", "по", "с", "у", "за", "д�
 def tokens(value):
     return [w for w in re.findall(r"[а-яa-z0-9]+", norm(value)) if len(w) > 2 and w not in STOP_WORDS]
 
+def _search_flat(value):
+    if isinstance(value, dict):
+        return " ".join(_search_flat(k) + " " + _search_flat(v) for k, v in value.items())
+    if isinstance(value, (tuple, list, set)):
+        return " ".join(_search_flat(x) for x in value)
+    return str(value)
+
 def find(query):
+    """Local keyword search across service, symptom and sales knowledge cards."""
     q = norm(query)
     q_tokens = tokens(q)
     if not q_tokens:
@@ -789,22 +812,36 @@ def find(query):
     expanded = set(q_tokens)
     for word in q_tokens:
         expanded.update(tokens(SEARCH_ALIASES.get(word, "")))
+
     catalog = []
-    for kind, data in (("problem", PROBLEMS), ("service", SERVICES), ("script", SCRIPTS), ("sale", SALES), ("salesflow", SALES_FLOW)):
+    datasets = (("problem", PROBLEMS), ("service", SERVICES),
+                ("script", SCRIPTS), ("sale", SALES), ("salesflow", SALES_FLOW))
+    for kind, data in datasets:
         for name, details in data.items():
-            body = " ".join(details) if isinstance(details, (tuple, list)) else str(details)
-            searchable = norm(name + " " + body)
+            parts = [name, _search_flat(details)]
+            if kind == "service":
+                parts.extend((_search_flat(SERVICE_EXTRA.get(name, "")),
+                              _search_flat(SERVICE_DEEP.get(name, ""))))
+            elif kind == "problem":
+                parts.append(_search_flat(CONDITION_GUIDE.get(name, "")))
+            searchable = norm(" ".join(parts))
             searchable_tokens = set(tokens(searchable))
-            score = 0
-            if q in searchable:
-                score += 12
-            matched = expanded & searchable_tokens
-            score += len(matched) * 3
-            if name and norm(name) in q:
-                score += 8
-            # Exact user words in the card title are especially meaningful.
             title_tokens = set(tokens(name))
-            score += len(set(q_tokens) & title_tokens) * 4
+            exact_phrase = q in searchable
+            exact_matches = expanded & searchable_tokens
+            prefix_matches = set()
+            for query_word in expanded:
+                if len(query_word) >= 4 and any(
+                    term.startswith(query_word[:5]) or query_word.startswith(term[:5])
+                    for term in searchable_tokens if len(term) >= 4
+                ):
+                    prefix_matches.add(query_word)
+            score = (12 if exact_phrase else 0)
+            score += len(exact_matches) * 4
+            score += len(prefix_matches - exact_matches) * 2
+            score += len(set(q_tokens) & title_tokens) * 7
+            if name and norm(name) in q:
+                score += 10
             if score:
                 catalog.append((score, kind, name))
     catalog.sort(key=lambda x: (-x[0], x[1], x[2]))
