@@ -1,4 +1,5 @@
 import asyncio
+import difflib
 import os
 import re
 import sqlite3
@@ -881,7 +882,44 @@ def item_text(kind, name):
         extra = SERVICE_EXTRA.get(name, ("Подходящий вариант определяет врач после осмотра.", "План зависит от клинической ситуации.", "Не обещай результат, сроки или отсутствие дискомфорта.", "Предложи консультацию специалиста."))
         variants, factors, concerns, next_step = extra
         deep = SERVICE_DEEP.get(name, "Этапы, материалы и особенности восстановления определяются врачом индивидуально. Уточни у пациента его ожидания и предложи консультацию специалиста.")
-        return (f"🦷 {name}\n\nЧто это:\n{what}\n\nКогда применяется:\n{when}\n\nКак проходит:\n{how}\n\nПольза:\n{benefit}\n\nОграничения:\n{limits}\n\nВарианты и особенности:\n{variants}\n\nОт чего зависит план:\n{factors}\n\nПодробности для менеджера:\n{deep}\n\nЧастые опасения пациента:\n{concerns}\n\nЧто спросить:\n{ask}\n\nСледующий шаг менеджера:\n{next_step}\n\nВажно: окончательные показания, риски и план лечения определяет врач после осмотра и диагностики. Цены в справочнике не приводятся.")
+
+        # Удаляем повторяющиеся предложения между разделами, сохраняя первый
+        # содержательный вариант. Источники: SERVICES, SERVICE_EXTRA, SERVICE_DEEP.
+        sections = [
+            ("Что это", what), ("Когда применяется", when),
+            ("Как проходит", how), ("Польза", benefit),
+            ("Ограничения", limits), ("Варианты и особенности", variants),
+            ("От чего зависит план", factors),
+            ("Подробности для менеджера", deep),
+            ("Частые опасения пациента", concerns),
+            ("Что спросить", ask), ("Следующий шаг менеджера", next_step),
+        ]
+        seen_sentences = set()
+        rendered = []
+        for label, body in sections:
+            kept = []
+            for sentence in re.split(r"(?<=[.!?])\s+", str(body).strip()):
+                sentence = sentence.strip()
+                if not sentence:
+                    continue
+                key = re.sub(r"[^а-яa-z0-9]+", "", norm(sentence))
+                if not key or key in seen_sentences:
+                    continue
+                duplicate = any(
+                    difflib.SequenceMatcher(None, key, old_key).ratio() >= 0.88
+                    for old_key in seen_sentences
+                )
+                if duplicate:
+                    continue
+                seen_sentences.add(key)
+                kept.append(sentence)
+            if kept:
+                rendered.append(f"{label}:\n{' '.join(kept)}")
+        return (
+            f"🦷 {name}\n\n" + "\n\n".join(rendered) +
+            "\n\nВажно: окончательные показания, риски и план лечения "
+            "определяет врач после осмотра и диагностики. Цены в справочнике не приводятся."
+        )
     if kind == "script" and name in SCRIPTS:
         return f"💬 Готовое объяснение пациенту — {name}\n\n{SCRIPTS[name]}"
     if kind == "sale" and name in SALES:
