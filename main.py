@@ -521,8 +521,21 @@ def get_role(user_id):
 def has_global_client_access(user_id):
     return get_role(user_id) in {"owner", "supervisor"}
 
+# Activity timestamps are stored in UTC; shown and counted by Yekaterinburg time (UTC+5).
+ACTIVITY_LOCAL_OFFSET = timedelta(hours=5)
+
+def activity_time_for_display(value):
+    if not value:
+        return ""
+    try:
+        stored_utc = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        return (stored_utc + ACTIVITY_LOCAL_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return value
+
 def db_touch_activity(user_id, event_type):
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Keep database timestamps in UTC so server timezone changes cannot shift activity records.
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
     column = "message_count" if event_type == "message" else "callback_count"
     with db_connect() as conn:
         conn.execute(
@@ -535,10 +548,12 @@ def db_touch_activity(user_id, event_type):
         )
 
 def db_activity_report():
-    now = datetime.now()
-    today = now.strftime("%Y-%m-%d")
-    week = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-    month = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    now_utc = datetime.utcnow()
+    local_today = (now_utc + ACTIVITY_LOCAL_OFFSET).date()
+    today_start_utc = datetime.combine(local_today, datetime.min.time()) - ACTIVITY_LOCAL_OFFSET
+    today_start = today_start_utc.strftime("%Y-%m-%d %H:%M:%S")
+    week = (now_utc - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    month = (now_utc - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
     with db_connect() as conn:
         rows = conn.execute("""SELECT s.user_id, s.role, s.active, a.first_seen, a.last_seen,
                                      COALESCE(a.message_count,0) AS message_count,
@@ -547,12 +562,12 @@ def db_activity_report():
                               WHERE s.active=1
                               ORDER BY CASE WHEN a.last_seen IS NULL THEN 1 ELSE 0 END, a.last_seen DESC""").fetchall()
         owner = conn.execute("SELECT first_seen,last_seen,message_count,callback_count FROM user_activity WHERE user_id=?", (OWNER_ID,)).fetchone()
-    active_today = 1 if owner and owner["last_seen"] and owner["last_seen"].startswith(today) else 0
+    active_today = 1 if owner and owner["last_seen"] and owner["last_seen"] >= today_start else 0
     active_week = 1 if owner and owner["last_seen"] and owner["last_seen"] >= week else 0
     active_month = 1 if owner and owner["last_seen"] and owner["last_seen"] >= month else 0
     for row in rows:
         seen = row["last_seen"] or ""
-        active_today += int(bool(seen) and seen.startswith(today))
+        active_today += int(bool(seen) and seen >= today_start)
         active_week += int(bool(seen) and seen >= week)
         active_month += int(bool(seen) and seen >= month)
     return {
@@ -2012,11 +2027,11 @@ async def staff_activity(call: CallbackQuery):
         "Последняя активность:"
     ]
     owner = report["owner"]
-    owner_seen = owner["last_seen"] if owner and owner["last_seen"] else "ещё не зафиксирована"
+    owner_seen = activity_time_for_display(owner["last_seen"]) if owner and owner["last_seen"] else "ещё не зафиксирована"
     lines.append(f"• Владелец: {owner_seen}")
     for row in report["staff"]:
         role_label = "Менеджер" if row["role"] == "manager" else "Руководитель"
-        seen = row["last_seen"] or "ещё не заходил после обновления"
+        seen = activity_time_for_display(row["last_seen"]) if row["last_seen"] else "ещё не заходил после обновления"
         lines.append(f"• {role_label} {row['user_id']}: {seen}")
     lines.extend(["", "Учитываются сообщения и нажатия кнопок после установки версии со статистикой.",
                   "Текст сообщений не сохраняется. Прошлую активность восстановить нельзя."])
