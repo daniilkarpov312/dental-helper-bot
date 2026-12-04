@@ -22,8 +22,8 @@ OWNER_ID = int(os.getenv("OWNER_ID", "742539969") or 742539969)
 # Справочник. Диагноз и план лечения определяет стоматолог после осмотра.
 # Компактное главное меню: четыре основных раздела; дополнительные инструменты собраны в «Ещё».
 MENU = [
-    ("knowledge", "🦷 База знаний"), ("saleshub", "💬 Продажи"),
-    ("clients", "👥 CRM"), ("more", "➕ Ещё")
+    ("myday", "📅 Мой день"), ("knowledge", "🦷 База знаний"),
+    ("saleshub", "💬 Продажи"), ("clients", "👥 CRM"), ("more", "➕ Ещё")
 ]
 
 MESSAGE_TEMPLATES = {
@@ -647,6 +647,21 @@ def db_today_clients(user_id, all_access=False):
                             "AND status NOT IN (?,?,?) ORDER BY followup,id DESC LIMIT 50",
                             (int(user_id), today, *active_statuses)).fetchall()
 
+def db_my_day_counts(user_id, all_access=False):
+    today = datetime.now().strftime("%Y-%m-%d")
+    active = ("Записан", "Пришёл", "Отказ")
+    with db_connect() as conn:
+        where = "followup<>'' AND followup<=? AND status NOT IN (?,?,?)"
+        params = [today, *active]
+        if not all_access:
+            where = "user_id=? AND " + where
+            params.insert(0, int(user_id))
+        rows = conn.execute(f"SELECT followup FROM clients WHERE {where}", params).fetchall()
+    overdue = sum(1 for r in rows if r["followup"] < today)
+    due_today = sum(1 for r in rows if r["followup"] == today)
+    return len(rows), due_today, overdue
+
+
 def db_delete_client(client_id):
     with db_connect() as conn:
         conn.execute("DELETE FROM client_notes WHERE client_id=?", (int(client_id),))
@@ -937,19 +952,21 @@ def item_text(kind, name):
 
 async def home(message, user_id=None):
     user_id = user_id or message.from_user.id
-    await safe_edit(message, 
-        "🦷 DentalHelper 2.1\n\nКомпактный помощник менеджера стоматологии.\n"
-        "Выбери тематический раздел или напиши запрос обычным сообщением.\n"
-        "Примеры: «болит при накусывании», «коронка», «дорого», «запись на консультацию».\n\n"
-        "Команды: /search — поиск, /today — контакты на сегодня.",
+    total, today_count, overdue_count = db_my_day_counts(user_id, all_access=has_global_client_access(user_id))
+    await safe_edit(message,
+        "🦷 DentalHelper 2.2\n\n"
+        "Твой рабочий помощник: контроль контактов, CRM, база знаний и продажи.\n\n"
+        f"📌 Контакты к действию: {total}\n📅 На сегодня: {today_count}\n⏰ Просрочено: {overdue_count}\n\n"
+        "Выбери действие. Напоминания показываются только внутри бота при его открытии — автоматических сообщений нет.",
         reply_markup=main_keyboard(user_id))
 
 @dp.message(CommandStart())
 async def start(message: Message):
+    total, today_count, overdue_count = db_my_day_counts(message.from_user.id, all_access=has_global_client_access(message.from_user.id))
     await message.answer(
-        "🦷 Добро пожаловать в DentalHelper 2.1!\n\n"
-        "Помогу быстро найти информацию, подготовить объяснение пациенту и разобрать возражения.\n"
-        "Выбери раздел или отправь поисковый запрос обычным сообщением.\n\n"
+        "🦷 Добро пожаловать в DentalHelper 2.2!\n\n"
+        f"📌 Контакты к действию: {total}\n📅 На сегодня: {today_count}\n⏰ Просрочено: {overdue_count}\n\n"
+        "Быстрые действия — в меню ниже. Задачи и напоминания отображаются только при открытии бота; автоматических уведомлений нет.\n\n"
         "Важно: диагноз и план лечения определяет стоматолог после осмотра.",
         reply_markup=main_keyboard(message.from_user.id))
 
@@ -1010,9 +1027,19 @@ async def home_cb(call: CallbackQuery):
     await home(call.message, call.from_user.id)
     await call.answer()
 
+@dp.callback_query(F.data == "myday:open")
+async def myday_open(call: CallbackQuery):
+    await show_today(call)
+    await call.answer()
+
+
 @dp.callback_query(F.data.startswith("menu:"))
 async def menu(call: CallbackQuery):
     key = call.data.split(":", 1)[1]
+    if key == "myday":
+        await show_today(call)
+        await call.answer()
+        return
     if key == "knowledge":
         await safe_edit(call.message, "🦷 База знаний\n\nВыбери, что изучить:", reply_markup=section_keyboard([
             ("services", "🦷 Стоматологические услуги"), ("problems", "🔎 Симптомы и проблемы"),
@@ -1264,16 +1291,26 @@ async def recent_page_cb(call: CallbackQuery):
 
 async def show_today(call: CallbackQuery):
     rows = db_today_clients(call.from_user.id, all_access=has_global_client_access(call.from_user.id))
-    if not rows:
-        await safe_edit(call.message, "📅 На сегодня нет запланированных или просроченных контактов.\n\nДобавь дату следующего контакта в карточке клиента.", reply_markup=keyboard(["Назад"], "back"))
-        return
+    today = datetime.now().strftime("%Y-%m-%d")
+    overdue = [c for c in rows if c["followup"] < today]
+    due_today = [c for c in rows if c["followup"] == today]
     kb = InlineKeyboardBuilder()
-    for c in rows:
-        label = f"{c['followup']} · {c['name']} · {c['status']}"
-        kb.button(text=label[:60], callback_data=f"crm:view:{c['id']}")
+    for c in overdue:
+        kb.button(text=button_label(f"⏰ {c['followup']} · {c['name']} · {c['status']}"), callback_data=f"crm:view:{c['id']}")
+    for c in due_today:
+        kb.button(text=button_label(f"📅 Сегодня · {c['name']} · {c['status']}"), callback_data=f"crm:view:{c['id']}")
+    kb.button(text="➕ Добавить пациента", callback_data="crm:add")
+    kb.button(text="🔍 Найти пациента", callback_data="crm:search")
+    kb.button(text="👥 Открыть CRM", callback_data="menu:clients")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
-    await safe_edit(call.message, f"📅 На сегодня и просроченные контакты: {len(rows)}\nВыбери клиента:", reply_markup=kb.as_markup())
+    text_day = (f"📅 МОЙ ДЕНЬ\n\n⏰ Просрочено: {len(overdue)}\n📌 На сегодня: {len(due_today)}\n\n")
+    if rows:
+        text_day += "Сначала обработай просроченные контакты, затем сегодняшние. Нажми на пациента, чтобы открыть карточку."
+    else:
+        text_day += "На сегодня и ранее запланированных контактов нет. Добавь пациента или укажи дату следующего контакта в CRM."
+    text_day += "\n\nДанные берутся из текущих карточек CRM. Отдельные задачи пока не создаются; уведомления автоматически не отправляются."
+    await safe_edit(call.message, text_day, reply_markup=kb.as_markup())
 
 @dp.callback_query(F.data == "favorites")
 async def favorites_cb(call: CallbackQuery):
