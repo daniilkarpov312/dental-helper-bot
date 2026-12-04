@@ -1057,6 +1057,11 @@ async def menu(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("section:"))
 async def section_cb(call: CallbackQuery):
     key = call.data.split(":", 1)[1]
+    # Запоминаем, из какого подраздела открыт общий каталог карточек.
+    # Особенно важно для SCRIPTS: он используется и в базе знаний, и в продажах.
+    ITEM_PARENT_BY_USER[call.from_user.id] = "saleshub" if key == "quick" else "knowledge"
+    if key in {"sales", "questions", "salesflow", "quick", "builder", "compare", "glossary", "lost"}:
+        ITEM_PARENT_BY_USER[call.from_user.id] = "saleshub"
     if key == "services":
         await safe_edit(call.message, "🦷 Выбери стоматологическую услугу:", reply_markup=keyboard(SERVICES.keys(), "service"))
     elif key == "problems":
@@ -1112,6 +1117,7 @@ async def section_cb(call: CallbackQuery):
 # и клавиатуру до замены списка карточкой, чтобы кнопка «Назад» возвращала
 # именно туда, откуда был открыт материал (поиск, избранное, история или каталог).
 LAST_LIST_VIEWS = {}
+ITEM_PARENT_BY_USER = {}
 
 async def show_item(call, kind, name, page=0):
     if (kind, name) not in {(k, n) for k, data in (("problem", PROBLEMS), ("service", SERVICES), ("script", SCRIPTS), ("sale", SALES), ("salesflow", SALES_FLOW)) for n in data}:
@@ -1303,17 +1309,29 @@ async def back_cb(call: CallbackQuery):
             await safe_edit(call.message, previous_text, reply_markup=previous_markup)
         else:
             await home(call.message, call.from_user.id)
-    elif destination in {"service", "problem", "script"}:
-        parent = "knowledge"
-        title = "🦷 База знаний\n\nВыбери, что изучить:"
+    elif destination in {"service", "problem"}:
         items = [("services", "🦷 Стоматологические услуги"), ("problems", "🔎 Симптомы и проблемы"),
                  ("explain", "💬 Объяснения пациенту"), ("favorites", "⭐ Избранное"),
                  ("recent", "🕘 Недавно просмотренное")]
-        await safe_edit(call.message, title, reply_markup=section_keyboard(items))
+        await safe_edit(call.message, "🦷 База знаний\n\nВыбери, что изучить:", reply_markup=section_keyboard(items))
+    elif destination == "script":
+        if ITEM_PARENT_BY_USER.get(call.from_user.id) == "saleshub":
+            await safe_edit(call.message, "💬 Продажи и общение\n\nМатериалы для разговора с пациентом:", reply_markup=section_keyboard([
+                ("sales", "💰 Возражения"), ("questions", "❓ Выявление потребности"),
+                ("salesflow", "🧭 Этапы продажи"), ("quick", "⚡ Быстрые ответы"),
+                ("builder", "✍️ Конструктор сообщений"), ("compare", "⚖️ Сравнение услуг"),
+                ("glossary", "📖 Словарь терминов"), ("lost", "↩️ Возврат обращений")]))
+        else:
+            await safe_edit(call.message, "🦷 База знаний\n\nВыбери, что изучить:", reply_markup=section_keyboard([
+                ("services", "🦷 Стоматологические услуги"), ("problems", "🔎 Симптомы и проблемы"),
+                ("explain", "💬 Объяснения пациенту"), ("favorites", "⭐ Избранное"),
+                ("recent", "🕘 Недавно просмотренное")]))
     elif destination in {"sale", "salesflow"}:
-        items = [("sales", "💰 Возражения"), ("questions", "❓ Выявление потребности"),
-                 ("salesflow", "🧭 Этапы продажи"), ("quick", "⚡ Быстрые ответы")]
-        await safe_edit(call.message, "💬 Продажи и общение\n\nМатериалы для разговора с пациентом:", reply_markup=section_keyboard(items))
+        await safe_edit(call.message, "💬 Продажи и общение\n\nМатериалы для разговора с пациентом:", reply_markup=section_keyboard([
+            ("sales", "💰 Возражения"), ("questions", "❓ Выявление потребности"),
+            ("salesflow", "🧭 Этапы продажи"), ("quick", "⚡ Быстрые ответы"),
+            ("builder", "✍️ Конструктор сообщений"), ("compare", "⚖️ Сравнение услуг"),
+            ("glossary", "📖 Словарь терминов"), ("lost", "↩️ Возврат обращений")]))
     elif destination == "quiz":
         await safe_edit(call.message, "🎓 Обучение\n\nВыбери тест:", reply_markup=keyboard([f"Вопрос {i+1}" for i in range(len(QUIZ))], "quiz"))
     elif destination == "clients":
