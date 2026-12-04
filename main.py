@@ -402,7 +402,12 @@ CONDITION_GUIDE = {
     "Отёк лица или десны": "Отёк может сопровождать инфекцию и другие состояния. При быстро нарастающем отёке, затруднении дыхания или глотания, выраженном ограничении открывания рта, высокой температуре или распространении отёка нужна неотложная медицинская помощь. Не ограничиваться обычной записью на плановый приём.",
 }
 PROBLEMS.update({
-    name: (description, "Нужен очный осмотр стоматолога; способ лечения определяется после диагностики.", "Когда началось? Есть ли боль, отёк, температура, кровоточивость или ухудшение состояния?", description + " Менеджер не ставит диагноз; предложи консультацию специалиста.")
+    name: (
+        description.split("Что делает врач:", 1)[0].replace("Что происходит:", "").strip(),
+        "Нужен очный осмотр стоматолога; способ лечения определяется после диагностики.",
+        "Когда началось? Есть ли боль, отёк, температура, кровоточивость или ухудшение состояния?",
+        "По описанию симптомов нельзя надёжно определить диагноз. Врач проведёт осмотр и необходимую диагностику, затем объяснит возможные варианты помощи."
+    )
     for name, description in CONDITION_GUIDE.items()
 })
 
@@ -854,10 +859,10 @@ def item_text(kind, name):
         # Убираем повторяющийся учебный текст из дополнительного блока:
         # CONDITION_GUIDE используется как источник пояснения для менеджера,
         # но не дублируется после тех же причин и симптомов.
-        guide = CONDITION_GUIDE.get(name, "")
-        guide_clean = guide.strip()
-        if guide_clean.startswith("Что происходит:"):
-            guide_clean = guide_clean[len("Что происходит:"):].strip()
+        # CONDITION_GUIDE is the source used to build the PROBLEMS description.
+        # Do not append it again as an additional block: that caused the same
+        # clinical explanation to appear twice in the rendered card.
+        guide_clean = ""
         patient_phrase = say.strip()
         if not patient_phrase or patient_phrase == causes.strip():
             patient_phrase = (
