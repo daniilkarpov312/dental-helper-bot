@@ -850,9 +850,32 @@ def find(query):
 def item_text(kind, name):
     if kind == "problem" and name in PROBLEMS:
         causes, service, ask, say = PROBLEMS[name]
-        extra = CONDITION_GUIDE.get(name, "")
-        suffix = f"\n\nДополнительная информация:\n{extra}" if extra else ""
-        return f"🔎 {name}\n\nВозможные причины:\n{causes}\n\nКуда направить:\n{service}\n\nЧто уточнить:\n{ask}\n\nКак объяснить пациенту:\n{say}{suffix}\n\nВажно: диагноз и лечение определяет врач после осмотра."
+        # Убираем повторяющийся учебный текст из дополнительного блока:
+        # CONDITION_GUIDE используется как источник пояснения для менеджера,
+        # но не дублируется после тех же причин и симптомов.
+        guide = CONDITION_GUIDE.get(name, "")
+        guide_clean = guide.strip()
+        if guide_clean.startswith("Что происходит:"):
+            guide_clean = guide_clean[len("Что происходит:"):].strip()
+        patient_phrase = say.strip()
+        if not patient_phrase or patient_phrase == causes.strip():
+            patient_phrase = (
+                "По одним симптомам нельзя точно определить причину. "
+                "Врач проведёт осмотр и необходимую диагностику, затем объяснит варианты помощи."
+            )
+        # Если учебное описание уже содержится в причинах, не выводим его второй раз.
+        extra_block = ""
+        if guide_clean and norm(guide_clean) not in norm(causes) and norm(causes) not in norm(guide_clean):
+            extra_block = f"\n\nДополнительно для менеджера:\n{guide_clean}"
+        return (
+            f"🔎 {name}\n\n"
+            f"Возможные причины и проявления:\n{causes}\n\n"
+            f"Куда направить:\n{service}\n\n"
+            f"Что уточнить:\n{ask}\n\n"
+            f"Как объяснить пациенту:\n{patient_phrase}"
+            f"{extra_block}\n\n"
+            "Важно: диагноз и лечение определяет врач после осмотра."
+        )
     if kind == "service" and name in SERVICES:
         what, when, how, benefit, limits, ask = SERVICES[name]
         extra = SERVICE_EXTRA.get(name, ("Подходящий вариант определяет врач после осмотра.", "План зависит от клинической ситуации.", "Не обещай результат, сроки или отсутствие дискомфорта.", "Предложи консультацию специалиста."))
