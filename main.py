@@ -597,14 +597,15 @@ def db_add_recent(user_id, kind, name):
         conn.execute("INSERT INTO recent_items(user_id,kind,name,viewed_at) VALUES(?,?,?,?) "
                      "ON CONFLICT(user_id,kind,name) DO UPDATE SET viewed_at=excluded.viewed_at",
                      (int(user_id), kind, name, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-        conn.execute("DELETE FROM recent_items WHERE user_id=? AND (kind,name) NOT IN "
-                     "(SELECT kind,name FROM recent_items WHERE user_id=? ORDER BY viewed_at DESC LIMIT 12)",
-                     (int(user_id), int(user_id)))
 
-def db_list_recent(user_id):
+def db_list_recent(user_id, limit=10, offset=0):
     with db_connect() as conn:
-        return conn.execute("SELECT kind,name FROM recent_items WHERE user_id=? ORDER BY viewed_at DESC LIMIT 12",
-                            (int(user_id),)).fetchall()
+        return conn.execute("SELECT kind,name FROM recent_items WHERE user_id=? ORDER BY viewed_at DESC LIMIT ? OFFSET ?",
+                            (int(user_id), int(limit), int(offset))).fetchall()
+
+def db_count_recent(user_id):
+    with db_connect() as conn:
+        return conn.execute("SELECT COUNT(*) FROM recent_items WHERE user_id=?", (int(user_id),)).fetchone()[0]
 
 def db_lost_clients(user_id, all_access=False):
     with db_connect() as conn:
@@ -684,11 +685,42 @@ def item_name(kind, key):
     except (ValueError, IndexError):
         return None
 
+def button_label(value, limit=34):
+    """Короткая подпись кнопки; полное название остаётся в карточке."""
+    value = re.sub(r"\s+", " ", str(value)).strip()
+    if len(value) <= limit:
+        return value
+    return value[:limit - 1].rstrip() + "…"
+
+
+def split_message_pages(value, limit=3000):
+    """Делит длинную карточку по абзацам, не обрезая содержимое."""
+    paragraphs = str(value).split("\n\n")
+    pages, current = [], ""
+    for paragraph in paragraphs:
+        if len(paragraph) > limit:
+            if current:
+                pages.append(current)
+                current = ""
+            for start in range(0, len(paragraph), limit):
+                pages.append(paragraph[start:start + limit])
+            continue
+        candidate = paragraph if not current else current + "\n\n" + paragraph
+        if len(candidate) > limit:
+            pages.append(current)
+            current = paragraph
+        else:
+            current = candidate
+    if current:
+        pages.append(current)
+    return pages or [""]
+
+
 def keyboard(items, prefix, home=True):
     kb = InlineKeyboardBuilder()
     for item in items:
         callback_value = item_key(prefix, item) if prefix in {"problem", "service", "script", "sale", "salesflow"} else str(item)
-        kb.button(text=str(item)[:60], callback_data=f"{prefix}:{callback_value}")
+        kb.button(text=button_label(item), callback_data=f"{prefix}:{callback_value}")
     if home and prefix != "back":
         # Return to the parent list, while keeping a separate shortcut to the main menu.
         kb.button(text="⬅️ Назад", callback_data=f"back:{prefix}")
@@ -825,7 +857,7 @@ async def today_command(message: Message):
         return
     kb = InlineKeyboardBuilder()
     for c in rows:
-        kb.button(text=f"{c['followup']} · {c['name']} · {c['status']}"[:60], callback_data=f"crm:view:{c['id']}")
+        kb.button(text=button_label(f"{c['followup']} · {c['name']} · {c['status']}"), callback_data=f"crm:view:{c['id']}")
     kb.adjust(1)
     await message.answer(f"📅 Контактов на сегодня и просроченных: {len(rows)}", reply_markup=kb.as_markup())
 
@@ -854,18 +886,17 @@ async def text_search(message: Message):
     kind, name, score = results[0]
     second_score = results[1][2] if len(results) > 1 else 0
     if score >= 10 and (score - second_score >= 2 or score >= 18):
-        db_add_recent(message.from_user.id, kind, name)
         kb = InlineKeyboardBuilder()
-        kb.button(text="⭐ В избранное", callback_data=f"fav:{kind}:{item_key(kind, name)}")
+        kb.button(text="Открыть полный материал", callback_data=f"open:{kind}:{item_key(kind, name)}")
         kb.button(text="🏠 Главное меню", callback_data="home")
         kb.adjust(1)
-        await message.answer(item_text(kind, name), reply_markup=kb.as_markup())
+        await message.answer(f"Нашёл материал: {name}. Открой его — длинный текст будет разделён на удобные части.", reply_markup=kb.as_markup())
         return
 
     kb = InlineKeyboardBuilder()
     icons = {"problem": "🔎", "service": "🦷", "script": "💬", "sale": "💰", "salesflow": "🧭"}
     for result_kind, result_name, _ in results:
-        kb.button(text=f"{icons[result_kind]} {result_name}"[:60], callback_data=f"open:{result_kind}:{item_key(result_kind, result_name)}")
+        kb.button(text=button_label(f"{icons[result_kind]} {result_name}"), callback_data=f"open:{result_kind}:{item_key(result_kind, result_name)}")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
     await message.answer(f"Нашёл несколько подходящих материалов по запросу «{q}». Выбери наиболее подходящий:", reply_markup=kb.as_markup())
@@ -892,11 +923,15 @@ async def menu(call: CallbackQuery):
     elif key == "search":
         await safe_edit(call.message, "🔎 Напиши проблему, услугу, возражение или вопрос пациента обычным сообщением.\nНапример: имплантация, болит зуб, дорого, боюсь боли.", reply_markup=section_keyboard([("help", "ℹ️ Как пользоваться")]))
     elif key == "more":
-        await safe_edit(call.message, "➕ Дополнительные инструменты\n\nВыбери нужный раздел:", reply_markup=section_keyboard([
-            ("training", "🎓 Обучение сотрудников"),
-            ("analytics", "📊 Аналитика"),
-            ("search", "🔎 Поиск по базе")
-        ]))
+        # These destinations are handled by the menu: callback router.
+        # Do not use section_keyboard here: it emits section:<key> callbacks.
+        kb = InlineKeyboardBuilder()
+        kb.button(text="🎓 Обучение сотрудников", callback_data="menu:training")
+        kb.button(text="📊 Аналитика", callback_data="menu:analytics")
+        kb.button(text="🔎 Поиск по базе", callback_data="menu:search")
+        kb.button(text="🏠 Главное меню", callback_data="home")
+        kb.adjust(2, 1, 1)
+        await safe_edit(call.message, "➕ Дополнительные инструменты\n\nВыбери нужный раздел:", reply_markup=kb.as_markup())
     elif key == "clients":
         await show_client_menu(call.message, call.from_user.id)
     elif key == "training":
@@ -957,7 +992,7 @@ async def section_cb(call: CallbackQuery):
     elif key == "lost":
         rows = db_lost_clients(call.from_user.id, all_access=has_global_client_access(call.from_user.id))
         kb = InlineKeyboardBuilder()
-        for c in rows: kb.button(text=f"{c['name']} · {c['status']}"[:60], callback_data=f"crm:view:{c['id']}")
+        for c in rows: kb.button(text=button_label(f"{c['name']} · {c['status']}"), callback_data=f"crm:view:{c['id']}")
         kb.button(text="⬅️ Назад", callback_data="menu:saleshub")
         kb.adjust(1)
         await safe_edit(call.message, f"↩️ Обращения без записи: {len(rows)}\n\nПроверь причину отказа и дату следующего контакта. Не отправляй сообщения без согласия и соблюдения правил клиники.", reply_markup=kb.as_markup())
@@ -968,17 +1003,26 @@ async def section_cb(call: CallbackQuery):
         return
     await call.answer()
 
-async def show_item(call, kind, name):
+async def show_item(call, kind, name, page=0):
     if (kind, name) not in {(k, n) for k, data in (("problem", PROBLEMS), ("service", SERVICES), ("script", SCRIPTS), ("sale", SALES), ("salesflow", SALES_FLOW)) for n in data}:
         await call.answer("Материал не найден", show_alert=True)
         return
-    db_add_recent(call.from_user.id, kind, name)
+    if int(page) == 0:
+        db_add_recent(call.from_user.id, kind, name)
+    pages = split_message_pages(item_text(kind, name))
+    page = max(0, min(int(page), len(pages) - 1))
     kb = InlineKeyboardBuilder()
-    kb.button(text="⭐ В избранное", callback_data=f"fav:{kind}:{item_key(kind, name)}")
+    if page > 0:
+        kb.button(text="⬅️ Предыдущая часть", callback_data=f"itempage:{kind}:{item_key(kind, name)}:{page-1}")
+    if page + 1 < len(pages):
+        kb.button(text="Следующая часть ➡️", callback_data=f"itempage:{kind}:{item_key(kind, name)}:{page+1}")
+    if page == 0:
+        kb.button(text="⭐ В избранное", callback_data=f"fav:{kind}:{item_key(kind, name)}")
     kb.button(text="⬅️ Назад к списку", callback_data=f"back:{kind}")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
-    await safe_edit(call.message, item_text(kind, name), reply_markup=kb.as_markup())
+    suffix = f"\n\nЧасть {page+1} из {len(pages)}" if len(pages) > 1 else ""
+    await safe_edit(call.message, pages[page] + suffix, reply_markup=kb.as_markup())
     await call.answer()
 
 @dp.callback_query(F.data.startswith("open:"))
@@ -989,6 +1033,17 @@ async def open_cb(call: CallbackQuery):
         await call.answer("Материал не найден", show_alert=True)
         return
     await show_item(call, kind, name)
+
+@dp.callback_query(F.data.startswith("itempage:"))
+async def item_page_cb(call: CallbackQuery):
+    try:
+        _, kind, key, page = call.data.split(":", 3)
+        name = item_name(kind, key)
+        if not name:
+            raise ValueError
+        await show_item(call, kind, name, int(page))
+    except (ValueError, TypeError):
+        await call.answer("Страница не найдена", show_alert=True)
 
 @dp.callback_query(F.data.startswith("problem:"))
 async def problem_cb(call: CallbackQuery):
@@ -1047,23 +1102,42 @@ async def show_favorites(call: CallbackQuery):
     else:
         kb = InlineKeyboardBuilder()
         for kind, name in items:
-            kb.button(text=name[:60], callback_data=f"open:{kind}:{item_key(kind, name)}")
+            kb.button(text=button_label(name), callback_data=f"open:{kind}:{item_key(kind, name)}")
         kb.button(text="🏠 Главное меню", callback_data="home")
         kb.adjust(1)
         await safe_edit(call.message, "⭐ Сохранённые материалы:", reply_markup=kb.as_markup())
 
-async def show_recent(call: CallbackQuery):
-    items = [(row["kind"], row["name"]) for row in db_list_recent(call.from_user.id)]
+async def show_recent(call: CallbackQuery, page: int = 0):
+    page = max(0, int(page))
+    page_size = 10
+    total = db_count_recent(call.from_user.id)
+    items = [(row["kind"], row["name"]) for row in db_list_recent(call.from_user.id, page_size, page * page_size)]
     if not items:
         await safe_edit(call.message, "🕘 Здесь появятся последние просмотренные материалы.", reply_markup=keyboard(["Назад"], "back"))
         return
     kb = InlineKeyboardBuilder()
     for kind, name in items:
         if name in item_catalog(kind):
-            kb.button(text=name[:60], callback_data=f"open:{kind}:{item_key(kind, name)}")
+            kb.button(text=button_label(name), callback_data=f"open:{kind}:{item_key(kind, name)}")
+    if page > 0:
+        kb.button(text="⬅️ Предыдущие 10", callback_data=f"recent:page:{page-1}")
+    if (page + 1) * page_size < total:
+        kb.button(text="Показать ещё 10 ➡️", callback_data=f"recent:page:{page+1}")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
-    await safe_edit(call.message, "🕘 Недавно просмотренное:", reply_markup=kb.as_markup())
+    start = page * page_size + 1
+    end = min((page + 1) * page_size, total)
+    await safe_edit(call.message, f"🕘 Недавно просмотренное · {start}–{end} из {total}:", reply_markup=kb.as_markup())
+
+@dp.callback_query(F.data.startswith("recent:page:"))
+async def recent_page_cb(call: CallbackQuery):
+    try:
+        page = int(call.data.rsplit(":", 1)[1])
+    except ValueError:
+        await call.answer("Страница не найдена", show_alert=True)
+        return
+    await show_recent(call, page)
+    await call.answer()
 
 async def show_today(call: CallbackQuery):
     rows = db_today_clients(call.from_user.id, all_access=has_global_client_access(call.from_user.id))
@@ -1361,7 +1435,7 @@ async def crm_note_or_search(message: Message, state: FSMContext):
             return
         kb = InlineKeyboardBuilder()
         for c in rows:
-            kb.button(text=f"{c['name']} · {c['status']}"[:60], callback_data=f"crm:view:{c['id']}")
+            kb.button(text=button_label(f"{c['name']} · {c['status']}"), callback_data=f"crm:view:{c['id']}")
         kb.button(text="🏠 Главное меню", callback_data="home")
         kb.adjust(1)
         await message.answer("Результаты поиска:", reply_markup=kb.as_markup())
