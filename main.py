@@ -1076,7 +1076,12 @@ async def section_cb(call: CallbackQuery):
         await safe_edit(call.message, "💰 Выбери возражение пациента:", reply_markup=keyboard(SALES.keys(), "sale"))
     elif key == "questions":
         text = "❓ Вопросы для выявления потребности\n\n" + "\n".join(f"{i+1}. {x}" for i, x in enumerate(QUESTIONS))
-        await safe_edit(call.message, text, reply_markup=keyboard(["Назад"], "back"))
+        # Возвращаем именно в меню «Продажи и общение», а не в главное меню.
+        back_kb = InlineKeyboardBuilder()
+        back_kb.button(text="⬅️ Назад", callback_data="menu:saleshub")
+        back_kb.button(text="🏠 Главное меню", callback_data="home")
+        back_kb.adjust(1)
+        await safe_edit(call.message, text, reply_markup=back_kb.as_markup())
     elif key == "salesflow":
         await safe_edit(call.message, "🧭 Продажа от первого обращения до записи\n\nВыбери этап:", reply_markup=keyboard(SALES_FLOW.keys(), "salesflow"))
     elif key == "quick":
