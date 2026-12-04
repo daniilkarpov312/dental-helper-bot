@@ -23,7 +23,7 @@ OWNER_ID = int(os.getenv("OWNER_ID", "742539969") or 742539969)
 # Компактное главное меню: четыре основных раздела; дополнительные инструменты собраны в «Ещё».
 MENU = [
     ("myday", "📅 Мой день"), ("knowledge", "🦷 База знаний"),
-    ("saleshub", "💬 Продажи"), ("clients", "👥 CRM"), ("more", "➕ Ещё")
+    ("saleshub", "💬 Продажи"), ("clients", "👥 Пациенты"), ("more", "➕ Ещё")
 ]
 
 MESSAGE_TEMPLATES = {
@@ -545,11 +545,32 @@ def db_list_clients(user_id, limit=30, all_access=False):
         return conn.execute("SELECT * FROM clients WHERE user_id=? ORDER BY CASE WHEN followup='' THEN 1 ELSE 0 END, followup, id DESC LIMIT ?", (user_id, limit)).fetchall()
 
 def db_search_clients(user_id, query, all_access=False):
+    """Search only records visible to this role; notes are included in matching."""
     q = f"%{query}%"
     with db_connect() as conn:
         if all_access:
-            return conn.execute("SELECT * FROM clients WHERE name LIKE ? OR phone LIKE ? OR service LIKE ? ORDER BY id DESC LIMIT 20", (q, q, q)).fetchall()
-        return conn.execute("SELECT * FROM clients WHERE user_id=? AND (name LIKE ? OR phone LIKE ? OR service LIKE ?) ORDER BY id DESC LIMIT 20", (user_id, q, q, q)).fetchall()
+            return conn.execute("""SELECT c.*, GROUP_CONCAT(n.note, ' ') AS search_notes
+                FROM clients c LEFT JOIN client_notes n ON n.client_id=c.id
+                WHERE c.name LIKE ? OR c.phone LIKE ? OR c.service LIKE ?
+                   OR c.comment LIKE ? OR n.note LIKE ?
+                GROUP BY c.id ORDER BY c.id DESC LIMIT 100""", (q, q, q, q, q)).fetchall()
+        return conn.execute("""SELECT c.*, GROUP_CONCAT(n.note, ' ') AS search_notes
+            FROM clients c LEFT JOIN client_notes n ON n.client_id=c.id
+            WHERE c.user_id=? AND (c.name LIKE ? OR c.phone LIKE ? OR c.service LIKE ?
+                   OR c.comment LIKE ? OR n.note LIKE ?)
+            GROUP BY c.id ORDER BY c.id DESC LIMIT 100""", (user_id, q, q, q, q, q)).fetchall()
+
+
+def db_visible_clients_for_search(user_id, all_access=False):
+    """Fetch only role-authorized records for typo-tolerant local ranking."""
+    with db_connect() as conn:
+        if all_access:
+            return conn.execute("""SELECT c.*, GROUP_CONCAT(n.note, ' ') AS search_notes
+                FROM clients c LEFT JOIN client_notes n ON n.client_id=c.id
+                GROUP BY c.id ORDER BY c.id DESC LIMIT 500""").fetchall()
+        return conn.execute("""SELECT c.*, GROUP_CONCAT(n.note, ' ') AS search_notes
+            FROM clients c LEFT JOIN client_notes n ON n.client_id=c.id
+            WHERE c.user_id=? GROUP BY c.id ORDER BY c.id DESC LIMIT 500""", (user_id,)).fetchall()
 
 def db_update_client(user_id, client_id, field, value, all_access=False):
     if field not in {"status", "followup"}:
@@ -775,7 +796,8 @@ def norm(s):
 
 SEARCH_ALIASES = {
     "зубная боль": "болит зуб боль зуба ноет зуб",
-    "болит": "боль болит ноет ноющая ноющий",
+    "болит": "боль болит болят ноет ноющая ноющий",
+    "болят": "боль болит болят ноет зубная боль",
     "десна": "десны десна гингивит кровоточивость",
     "кровь": "кровоточат кровоточивость кровь",
     "запах": "неприятный запах галитоз",
@@ -810,6 +832,10 @@ SEARCH_ALIASES = {
     "рассрочка": "оплата бюджет дорого стоимость",
     "отказ": "возражение дорого боюсь подумаю отказ",
     "подумаю": "возражение сомнение перезвонить решение",
+    "поставить зуб": "имплантация имплант протезирование отсутствует зуб",
+    "хочу поставить": "имплантация имплант протезирование коронка",
+    "записать на консультацию": "запись консультация прием записаться",
+    "пациент думает": "подумаю сомнение возражение перезвонить решение",
 }
 
 STOP_WORDS = {"и", "а", "но", "в", "на", "по", "с", "у", "за", "для", "что", "как", "это", "мне", "уже", "есть", "ли", "пациент", "проблема", "проблемы"}
@@ -831,6 +857,10 @@ def find(query):
     if not q_tokens:
         return []
     expanded = set(q_tokens)
+    # Phrase aliases help map natural requests to the clinic's terminology.
+    for phrase, aliases in SEARCH_ALIASES.items():
+        if " " in phrase and phrase in q:
+            expanded.update(tokens(aliases))
     for word in q_tokens:
         expanded.update(tokens(SEARCH_ALIASES.get(word, "")))
 
@@ -861,12 +891,53 @@ def find(query):
             score += len(exact_matches) * 4
             score += len(prefix_matches - exact_matches) * 2
             score += len(set(q_tokens) & title_tokens) * 7
+            # Tolerate a one-character typo in longer words without an external service.
+            fuzzy_matches = 0
+            for query_word in q_tokens:
+                if query_word in searchable_tokens or len(query_word) < 5:
+                    continue
+                if any(difflib.SequenceMatcher(None, query_word, term).ratio() >= 0.82
+                       for term in searchable_tokens if abs(len(term) - len(query_word)) <= 1):
+                    fuzzy_matches += 1
+            score += fuzzy_matches * 3
             if name and norm(name) in q:
                 score += 10
             if score:
                 catalog.append((score, kind, name))
     catalog.sort(key=lambda x: (-x[0], x[1], x[2]))
     return [(kind, name, score) for score, kind, name in catalog[:10]]
+
+
+def find_patients(user_id, query, all_access=False, limit=5):
+    """Role-safe patient search by name, phone, service, comment and interaction notes."""
+    q = norm(query)
+    q_tokens = tokens(q)
+    if not q_tokens:
+        return []
+    rows = db_visible_clients_for_search(user_id, all_access=all_access)
+    ranked = []
+    for row in rows:
+        fields = [row['name'], row['phone'], row['service'], row['comment'], row['search_notes'] or '']
+        haystack = norm(' '.join(str(x or '') for x in fields))
+        words = set(tokens(haystack))
+        score = 0
+        for word in q_tokens:
+            if word in words:
+                score += 8
+            elif len(word) >= 5 and any(difflib.SequenceMatcher(None, word, candidate).ratio() >= 0.82
+                                        for candidate in words if abs(len(candidate)-len(word)) <= 1):
+                score += 4
+        if q in haystack:
+            score += 12
+        # Phone searches should also match digit fragments exactly.
+        digits = re.sub(r'\D', '', query)
+        phone = re.sub(r'\D', '', str(row['phone'] or ''))
+        if len(digits) >= 3 and digits in phone:
+            score += 15
+        if score:
+            ranked.append((score, row))
+    ranked.sort(key=lambda item: (-item[0], -int(item[1]['id'])))
+    return [row for _, row in ranked[:limit]]
 
 def item_text(kind, name):
     if kind == "problem" and name in PROBLEMS:
@@ -996,31 +1067,32 @@ async def text_search(message: Message):
     q = message.text.strip()
     if q.startswith("/"):
         return
-    results = find(q)
-    if not results:
+    knowledge = find(q)
+    patients = find_patients(message.from_user.id, q,
+                             all_access=has_global_client_access(message.from_user.id), limit=5)
+    if not knowledge and not patients:
         await message.answer(
-            "Пока не нашёл подходящий материал. Попробуй написать конкретнее: «болит зуб», «кровоточат дёсны», «имплантация», «боюсь боли» или «дорого».",
+            "Пока ничего не нашёл. Попробуй другую формулировку: «болит зуб», «хочу поставить зуб», «дорого», «пациент думает» или фамилию пациента.",
             reply_markup=main_keyboard(message.from_user.id))
-        return
-
-    # Если запрос достаточно конкретный — сразу показываем ответ, без перехода в раздел.
-    kind, name, score = results[0]
-    second_score = results[1][2] if len(results) > 1 else 0
-    if score >= 10 and (score - second_score >= 2 or score >= 18):
-        kb = InlineKeyboardBuilder()
-        kb.button(text="Открыть полный материал", callback_data=f"open:{kind}:{item_key(kind, name)}")
-        kb.button(text="🏠 Главное меню", callback_data="home")
-        kb.adjust(1)
-        await message.answer(f"Нашёл материал: {name}. Открой его — длинный текст будет разделён на удобные части.", reply_markup=kb.as_markup())
         return
 
     kb = InlineKeyboardBuilder()
     icons = {"problem": "🔎", "service": "🦷", "script": "💬", "sale": "💰", "salesflow": "🧭"}
-    for result_kind, result_name, _ in results:
-        kb.button(text=button_label(f"{icons[result_kind]} {result_name}"), callback_data=f"open:{result_kind}:{item_key(result_kind, result_name)}")
+    lines = [f"🔎 Результаты по запросу: «{q[:80]}»"]
+    if knowledge:
+        lines.append("\n📚 База знаний")
+        for kind, name, score in knowledge[:7]:
+            kb.button(text=button_label(f"{icons.get(kind, '📄')} {name}"),
+                      callback_data=f"open:{kind}:{item_key(kind, name)}")
+    if patients:
+        lines.append("\n👥 Пациенты")
+        for patient in patients:
+            service = f" · {patient['service']}" if patient['service'] else ""
+            kb.button(text=button_label(f"👤 {patient['name']}{service}"),
+                      callback_data=f"crm:view:{patient['id']}")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
-    await message.answer(f"Нашёл несколько подходящих материалов по запросу «{q}». Выбери наиболее подходящий:", reply_markup=kb.as_markup())
+    await message.answer("\n".join(lines), reply_markup=kb.as_markup())
 
 @dp.callback_query(F.data == "home")
 async def home_cb(call: CallbackQuery):
