@@ -1458,14 +1458,14 @@ async def back_cb(call: CallbackQuery):
 async def show_client_menu(message, user_id):
     role = get_role(user_id)
     kb = InlineKeyboardBuilder()
-    kb.button(text="➕ Добавить клиента", callback_data="crm:add")
-    kb.button(text="📋 Список клиентов", callback_data="crm:list")
-    kb.button(text="🔍 Найти клиента", callback_data="crm:search")
+    kb.button(text="➕ Добавить пациента", callback_data="crm:add")
+    kb.button(text="📋 Список пациентов", callback_data="crm:list")
+    kb.button(text="🔍 Найти пациента", callback_data="crm:search")
     kb.button(text="📅 На сегодня", callback_data="menu:today")
     kb.button(text="📊 Моя статистика", callback_data="crm:stats")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
-    title = "👥 Общая клиентская база" if role in {"owner", "supervisor"} else "👥 Мой журнал клиентов"
+    title = "👥 Общая база пациентов" if role in {"owner", "supervisor"} else "👥 Мой журнал пациентов"
     detail = "Владелец и руководитель видят все карточки; менеджер — только свои." if role in {"owner", "supervisor"} else "Здесь хранятся только твои обращения и заметки."
     await safe_edit(message, title + "\n\n" + detail + " Контакты, услуга, статус и дата следующего контакта.", reply_markup=kb.as_markup())
 
@@ -1477,7 +1477,7 @@ def client_keyboard(client_id, can_edit=True, is_owner=False):
         kb.button(text="📅 Изменить дату контакта", callback_data=f"crm:date:{client_id}")
         kb.button(text="🧾 Указать причину отказа", callback_data=f"crm:reason:{client_id}")
     if is_owner:
-        kb.button(text="🗑 Удалить клиента", callback_data=f"crm:delete:{client_id}")
+        kb.button(text="🗑 Удалить пациента", callback_data=f"crm:delete:{client_id}")
     kb.button(text="⬅️ К списку", callback_data="crm:list")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
@@ -1488,7 +1488,7 @@ async def send_client_card(target, user_id, client_id, edit=False):
     all_access = role in {"owner", "supervisor"}
     c = db_get_client(user_id, client_id, all_access=all_access)
     if not c:
-        msg = "Клиент не найден. Возможно, карточка уже недоступна."
+        msg = "Пациент не найден. Возможно, карточка уже недоступна."
         if edit:
             await safe_edit(target, msg, reply_markup=keyboard(["Назад"], "back"))
         else:
@@ -1496,7 +1496,7 @@ async def send_client_card(target, user_id, client_id, edit=False):
         return
     notes = db_notes(user_id, client_id, all_access=all_access)
     note_text = "\n".join(f"• {n['created_at']}: {n['note']}" for n in notes) if notes else "Пока нет заметок."
-    text = (f"👤 Клиент №{c['id']} — {c['name']}\n\nТелефон: {c['phone'] or 'не указан'}\n"
+    text = (f"👤 Пациент №{c['id']} — {c['name']}\n\nТелефон: {c['phone'] or 'не указан'}\n"
             f"Интерес: {c['service'] or 'не указано'}\nИсточник: {c['source'] or 'не указан'}\n"
             f"Статус: {c['status']}\nПричина отказа: {c['lost_reason'] or 'не указана'}\nСледующий контакт: {c['followup'] or 'не назначен'}\n"
             f"Комментарий: {c['comment'] or 'нет'}\n\nИстория заметок:\n{note_text}")
@@ -1508,7 +1508,7 @@ async def send_client_card(target, user_id, client_id, edit=False):
 @dp.callback_query(F.data.startswith("crm:delete:"))
 async def crm_delete_confirm(call: CallbackQuery):
     if get_role(call.from_user.id) != "owner":
-        await call.answer("Удалять клиентов может только владелец.", show_alert=True)
+        await call.answer("Удалять пациентов может только владелец.", show_alert=True)
         return
     try:
         client_id = int(call.data.rsplit(":", 1)[1])
@@ -1516,19 +1516,19 @@ async def crm_delete_confirm(call: CallbackQuery):
         await call.answer("Некорректный номер карточки", show_alert=True)
         return
     if not db_get_client(call.from_user.id, client_id, all_access=True):
-        await call.answer("Клиент не найден", show_alert=True)
+        await call.answer("Пациент не найден", show_alert=True)
         return
     kb = InlineKeyboardBuilder()
     kb.button(text="Да, удалить", callback_data=f"crm:deleteyes:{client_id}")
     kb.button(text="Отмена", callback_data=f"crm:view:{client_id}")
     kb.adjust(1)
-    await safe_edit(call.message, "⚠️ Удалить эту карточку клиента вместе со всеми заметками? Это действие нельзя отменить.", reply_markup=kb.as_markup())
+    await safe_edit(call.message, "⚠️ Удалить эту карточку пациента вместе со всеми заметками? Это действие нельзя отменить.", reply_markup=kb.as_markup())
     await call.answer()
 
 @dp.callback_query(F.data.startswith("crm:deleteyes:"))
 async def crm_delete_yes(call: CallbackQuery):
     if get_role(call.from_user.id) != "owner":
-        await call.answer("Удалять клиентов может только владелец.", show_alert=True)
+        await call.answer("Удалять пациентов может только владелец.", show_alert=True)
         return
     try:
         client_id = int(call.data.rsplit(":", 1)[1])
@@ -1536,8 +1536,8 @@ async def crm_delete_yes(call: CallbackQuery):
         await call.answer("Некорректный номер карточки", show_alert=True)
         return
     if db_delete_client(client_id):
-        await safe_edit(call.message, "✅ Карточка клиента и связанные заметки удалены.", reply_markup=keyboard(["Назад"], "back"))
-        await call.answer("Клиент удалён")
+        await safe_edit(call.message, "✅ Карточка пациента и связанные заметки удалены.", reply_markup=keyboard(["Назад"], "back"))
+        await call.answer("Пациент удалён")
     else:
         await call.answer("Карточка уже не найдена", show_alert=True)
 
@@ -1545,7 +1545,7 @@ async def crm_delete_yes(call: CallbackQuery):
 async def crm_add(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(ClientForm.name)
-    await call.message.answer("➕ Новый клиент\n\nНапиши имя клиента. Для отмены отправь /cancel.")
+    await call.message.answer("➕ Новый пациент\n\nНапиши имя пациента. Для отмены отправь /cancel.")
     await call.answer()
 
 @dp.message(ClientForm.name)
@@ -1556,7 +1556,7 @@ async def crm_name(message: Message, state: FSMContext):
         return
     await state.update_data(name=name)
     await state.set_state(ClientForm.phone)
-    await message.answer("Укажи телефон клиента или отправь «-», если пока не хочешь его сохранять.")
+    await message.answer("Укажи телефон пациента или отправь «-», если пока не хочешь его сохранять.")
 
 @dp.message(ClientForm.phone)
 async def crm_phone(message: Message, state: FSMContext):
@@ -1566,14 +1566,14 @@ async def crm_phone(message: Message, state: FSMContext):
         return
     await state.update_data(phone="" if phone == "-" else phone)
     await state.set_state(ClientForm.service)
-    await message.answer("Какая услуга интересует клиента? Например: имплантация, коронка, гигиена. Можно «-».")
+    await message.answer("Какая услуга интересует пациента? Например: имплантация, коронка, гигиена. Можно «-».")
 
 @dp.message(ClientForm.service)
 async def crm_service(message: Message, state: FSMContext):
     value = message.text.strip()
     await state.update_data(service="" if value == "-" else value[:120])
     await state.set_state(ClientForm.source)
-    await message.answer("Откуда пришёл клиент? Например: звонок, сайт, мессенджер, рекомендация. Можно «-».")
+    await message.answer("Откуда пришёл пациент? Например: звонок, сайт, мессенджер, рекомендация. Можно «-».")
 
 @dp.message(ClientForm.source)
 async def crm_source(message: Message, state: FSMContext):
@@ -1623,14 +1623,14 @@ async def crm_comment(message: Message, state: FSMContext):
     data["comment"] = "" if value == "-" else value[:500]
     client_id = db_add_client(message.from_user.id, data)
     await state.clear()
-    await message.answer(f"✅ Клиент сохранён. Номер карточки: {client_id}")
+    await message.answer(f"✅ Пациент сохранён. Номер карточки: {client_id}")
     await send_client_card(message, message.from_user.id, client_id, edit=False)
 
 @dp.callback_query(F.data == "crm:list")
 async def crm_list(call: CallbackQuery):
     rows = db_list_clients(call.from_user.id, all_access=has_global_client_access(call.from_user.id))
     if not rows:
-        await safe_edit(call.message, "📋 Клиентов пока нет. Нажми «Добавить клиента», чтобы создать первую карточку.", reply_markup=keyboard(["Назад"], "back"))
+        await safe_edit(call.message, "📋 Пациентов пока нет. Нажми «Добавить пациента», чтобы создать первую карточку.", reply_markup=keyboard(["Назад"], "back"))
     else:
         kb = InlineKeyboardBuilder()
         for c in rows:
@@ -1641,7 +1641,7 @@ async def crm_list(call: CallbackQuery):
         kb.button(text="⬅️ В журнал", callback_data="menu:clients")
         kb.button(text="🏠 Главное меню", callback_data="home")
         kb.adjust(1)
-        await safe_edit(call.message, "📋 Последние клиенты (до 30):", reply_markup=kb.as_markup())
+        await safe_edit(call.message, "📋 Последние пациенты (до 30):", reply_markup=kb.as_markup())
     await call.answer()
 
 @dp.callback_query(F.data == "crm:search")
@@ -1650,7 +1650,7 @@ async def crm_search_start(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(ClientNoteForm.note)
     await state.update_data(search_mode=True)
-    await call.message.answer("🔍 Напиши имя, телефон или услугу для поиска по своим клиентам. Для отмены — /cancel.")
+    await call.message.answer("🔍 Напиши имя, телефон или услугу для поиска по своим пациентам. Для отмены — /cancel.")
     await call.answer()
 
 @dp.callback_query(F.data.startswith("crm:view:"))
@@ -1666,7 +1666,7 @@ async def crm_note_start(call: CallbackQuery, state: FSMContext):
         return
     client_id = int(call.data.rsplit(":", 1)[1])
     if not db_get_client(call.from_user.id, client_id, all_access=has_global_client_access(call.from_user.id)):
-        await call.answer("Клиент не найден", show_alert=True)
+        await call.answer("Пациент не найден", show_alert=True)
         return
     await state.clear()
     await state.set_state(ClientNoteForm.note)
@@ -1723,7 +1723,7 @@ async def crm_status_menu(call: CallbackQuery):
         return
     client_id = int(call.data.rsplit(":", 1)[1])
     if not db_get_client(call.from_user.id, client_id, all_access=has_global_client_access(call.from_user.id)):
-        await call.answer("Клиент не найден", show_alert=True)
+        await call.answer("Пациент не найден", show_alert=True)
         return
     kb = InlineKeyboardBuilder()
     for i, status in enumerate(CLIENT_STATUSES):
@@ -1746,7 +1746,7 @@ async def crm_set_status(call: CallbackQuery):
         await call.answer("Статус не найден", show_alert=True)
         return
     if not db_get_client(call.from_user.id, client_id, all_access=get_role(call.from_user.id)=="owner"):
-        await call.answer("Клиент не найден", show_alert=True)
+        await call.answer("Пациент не найден", show_alert=True)
         return
     db_update_client(call.from_user.id, client_id, "status", status, all_access=get_role(call.from_user.id)=="owner")
     await send_client_card(call.message, call.from_user.id, client_id, edit=True)
@@ -1759,7 +1759,7 @@ async def crm_date_start(call: CallbackQuery, state: FSMContext):
         return
     client_id = int(call.data.rsplit(":", 1)[1])
     if not db_get_client(call.from_user.id, client_id, all_access=has_global_client_access(call.from_user.id)):
-        await call.answer("Клиент не найден", show_alert=True)
+        await call.answer("Пациент не найден", show_alert=True)
         return
     await state.clear()
     await state.set_state(ClientNoteForm.note)
@@ -1771,7 +1771,7 @@ async def crm_date_start(call: CallbackQuery, state: FSMContext):
 async def crm_stats(call: CallbackQuery):
     total, by_status, due = db_stats(call.from_user.id, all_access=has_global_client_access(call.from_user.id))
     lines = [f"• {s}: {by_status.get(s, 0)}" for s in CLIENT_STATUSES]
-    await safe_edit(call.message, "📊 Моя статистика\n\n" + f"Всего клиентов: {total}\nКонтакт запланирован на сегодня или просрочен: {due}\n\n" + "\n".join(lines), reply_markup=keyboard(["Назад"], "back"))
+    await safe_edit(call.message, "📊 Моя статистика\n\n" + f"Всего пациентов: {total}\nКонтакт запланирован на сегодня или просрочен: {due}\n\n" + "\n".join(lines), reply_markup=keyboard(["Назад"], "back"))
     await call.answer()
 
 
@@ -1786,7 +1786,7 @@ async def staff_menu(call: CallbackQuery):
     kb.button(text="📈 Отчёт по команде", callback_data="staff:report")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
-    await safe_edit(call.message, "⚙️ Управление сотрудниками\n\nДобавляй сотрудников по их числовому Telegram ID. Менеджер работает со своими клиентами, руководитель видит общую базу только для просмотра.", reply_markup=kb.as_markup())
+    await safe_edit(call.message, "⚙️ Управление сотрудниками\n\nДобавляй сотрудников по их числовому Telegram ID. Менеджер работает со своими пациентами, руководитель видит общую базу только для просмотра.", reply_markup=kb.as_markup())
     await call.answer()
 
 @dp.callback_query(F.data == "staff:add")
@@ -1926,7 +1926,7 @@ async def crm_reason_start(call: CallbackQuery, state: FSMContext):
         await call.answer("Режим просмотра: изменение карточек недоступно.", show_alert=True); return
     client_id = int(call.data.rsplit(":",1)[1])
     if not db_get_client(call.from_user.id, client_id, all_access=get_role(call.from_user.id)=="owner"):
-        await call.answer("Клиент не найден", show_alert=True); return
+        await call.answer("Пациент не найден", show_alert=True); return
     await state.clear(); await state.set_state(LostReasonForm.reason); await state.update_data(client_id=client_id)
     await call.message.answer("Укажи причину, по которой пациент не записался или отказался (например: стоимость, сроки, страх, выбрал другую клинику, не удалось связаться). Не добавляй медицинские диагнозы. Для отмены /cancel.")
     await call.answer()
@@ -1946,7 +1946,7 @@ async def staff_report(call: CallbackQuery):
     if get_role(call.from_user.id) != "owner":
         await call.answer("Отчёт по команде доступен владельцу.", show_alert=True); return
     rows = db_team_report()
-    if not rows: text_report = "Пока нет клиентских обращений."
+    if not rows: text_report = "Пока нет обращений пациентов."
     else:
         lines=[]
         for r in rows:
