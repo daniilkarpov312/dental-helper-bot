@@ -1108,11 +1108,18 @@ async def section_cb(call: CallbackQuery):
         return
     await call.answer()
 
+# Последний экран со списком для каждого пользователя. Сохраняем исходный текст
+# и клавиатуру до замены списка карточкой, чтобы кнопка «Назад» возвращала
+# именно туда, откуда был открыт материал (поиск, избранное, история или каталог).
+LAST_LIST_VIEWS = {}
+
 async def show_item(call, kind, name, page=0):
     if (kind, name) not in {(k, n) for k, data in (("problem", PROBLEMS), ("service", SERVICES), ("script", SCRIPTS), ("sale", SALES), ("salesflow", SALES_FLOW)) for n in data}:
         await call.answer("Материал не найден", show_alert=True)
         return
     if int(page) == 0:
+        if call.message and call.message.text and call.message.reply_markup:
+            LAST_LIST_VIEWS[call.from_user.id] = (call.message.text, call.message.reply_markup)
         db_add_recent(call.from_user.id, kind, name)
     pages = split_message_pages(item_text(kind, name))
     page = max(0, min(int(page), len(pages) - 1))
@@ -1123,7 +1130,7 @@ async def show_item(call, kind, name, page=0):
         kb.button(text="Следующая часть ➡️", callback_data=f"itempage:{kind}:{item_key(kind, name)}:{page+1}")
     if page == 0:
         kb.button(text="⭐ В избранное", callback_data=f"fav:{kind}:{item_key(kind, name)}")
-    kb.button(text="⬅️ Назад к списку", callback_data=f"back:{kind}")
+    kb.button(text="⬅️ Назад к списку", callback_data="back:last")
     kb.button(text="🏠 Главное меню", callback_data="home")
     kb.adjust(1)
     suffix = f"\n\nЧасть {page+1} из {len(pages)}" if len(pages) > 1 else ""
@@ -1289,7 +1296,14 @@ async def quiz_answer(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("back:"))
 async def back_cb(call: CallbackQuery):
     destination = call.data.split(":", 1)[1]
-    if destination in {"service", "problem", "script"}:
+    if destination == "last":
+        previous = LAST_LIST_VIEWS.get(call.from_user.id)
+        if previous:
+            previous_text, previous_markup = previous
+            await safe_edit(call.message, previous_text, reply_markup=previous_markup)
+        else:
+            await home(call.message, call.from_user.id)
+    elif destination in {"service", "problem", "script"}:
         parent = "knowledge"
         title = "🦷 База знаний\n\nВыбери, что изучить:"
         items = [("services", "🦷 Стоматологические услуги"), ("problems", "🔎 Симптомы и проблемы"),
